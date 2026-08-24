@@ -1,7 +1,9 @@
 # Debugger regression: continue and pause are processed concurrently.
 Contract DebugAsyncPause:
-    def test_async_pause():
-        acc: int = 0
-        for i in Range(2000):
-            acc = acc + i
-        Return(acc)
+    def test_async_pause(value: string):
+        # Hash runtime input so this work cannot be constant-folded. The input
+        # size and iteration count keep the VM running across a scheduler tick.
+        for i in Range(800):
+            digest = Sha256(value.Clone())
+        NumEqualVerify(Size(value), 16384)
+        Return(1)

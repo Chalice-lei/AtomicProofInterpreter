@@ -363,6 +363,10 @@ public:
     ) const;
 
     const FunctionDebugInfo* getFunctionAtPC(size_t pc) const;
+    const FunctionDebugInfo* getFunctionAtPC(
+        size_t pc,
+        const BranchTrace& branchTrace
+    ) const;
 
     // PC 所在作用域内可见的全部变量
     std::vector<VariableDebugInfo> getVariablesInScope(size_t pc) const;

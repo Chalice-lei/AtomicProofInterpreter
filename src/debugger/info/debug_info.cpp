@@ -930,6 +930,39 @@ const FunctionDebugInfo* DebugInfo::getFunctionAtPC(size_t pc) const
     return nullptr;
 }
 
+const FunctionDebugInfo* DebugInfo::getFunctionAtPC(
+    size_t pc,
+    const BranchTrace& branchTrace
+) const
+{
+    const auto instruction = instructions.find(pc);
+    if (!branchTrace.empty() && instruction != instructions.end()) {
+        const SourceOrigin* origin = resolveOrigin(pc, branchTrace);
+        if (origin && !origin->functionName.empty()) {
+            const auto function = functions.find(origin->functionName);
+            if (function != functions.end() &&
+                pc >= function->second.startPC &&
+                pc < function->second.endPC) {
+                return &function->second;
+            }
+            return nullptr;
+        }
+
+        const bool hasPathQualifiedFunction = std::any_of(
+            instruction->second.origins.begin(),
+            instruction->second.origins.end(),
+            [](const SourceOrigin& candidate) {
+                return !candidate.path.empty() &&
+                       !candidate.functionName.empty();
+            }
+        );
+        if (hasPathQualifiedFunction) {
+            return nullptr;
+        }
+    }
+    return getFunctionAtPC(pc);
+}
+
 std::shared_ptr<ScopeDebugInfo> DebugInfo::getScopeById(ScopeId id) const
 {
     if (id == INVALID_SCOPE_ID) {

@@ -24,6 +24,10 @@ public:
         const BranchTrace& branchTrace
     );
     const FunctionDebugInfo* getCurrentFunction(size_t currentPC);
+    const FunctionDebugInfo* getCurrentFunction(
+        size_t currentPC,
+        const BranchTrace& branchTrace
+    );
 
     // 父作用域链（从内到外）
     std::vector<std::shared_ptr<ScopeDebugInfo>> getScopeChain(size_t currentPC);
@@ -70,6 +74,10 @@ private:
         const BranchTrace& branchTrace
     );
     const FunctionDebugInfo* findFunctionAtPC(size_t pc);
+    const FunctionDebugInfo* findFunctionAtPC(
+        size_t pc,
+        const BranchTrace& branchTrace
+    );
 
     void collectVariablesFromScope(
         std::shared_ptr<ScopeDebugInfo> scope,

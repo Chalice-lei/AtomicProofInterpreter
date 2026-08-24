@@ -38,7 +38,9 @@ bool FunctionBreakpoint::shouldBreak(const BVMSimulator& vm) const {
     }
 
     size_t currentPC = vm.getPC();
-    const FunctionDebugInfo* func = debugInfo->getFunctionAtPC(currentPC);
+    const FunctionDebugInfo* func = debugInfo->getFunctionAtPC(
+        currentPC, vm.getActiveBranchTrace()
+    );
 
     if (!func) {
         return false;

@@ -486,7 +486,9 @@ bool BVMSimulator::executeInstruction()
     // 改写栈顶后污染父帧变量检查。
     if (m_debugInfo && tracePC + 1 < m_bytecode.size()) {
         const auto* nextFunction =
-            m_debugInfo->getFunctionAtPC(tracePC + 1);
+            m_debugInfo->getFunctionAtPC(
+                tracePC + 1, getActiveBranchTrace()
+            );
         if (nextFunction && nextFunction->startPC == tracePC + 1) {
             callerStackBeforeFunctionEntry = m_mainStack.snapshot();
             callerAltStackBeforeFunctionEntry = m_altStack.snapshot();
@@ -500,7 +502,9 @@ bool BVMSimulator::executeInstruction()
             traceLocation = m_debugInfo->getSourceLocation(
                 tracePC, getActiveBranchTrace()
             );
-            if (const auto* func = m_debugInfo->getFunctionAtPC(tracePC)) {
+            if (const auto* func = m_debugInfo->getFunctionAtPC(
+                    tracePC, getActiveBranchTrace()
+                )) {
                 traceFunctionName = func->name;
             }
         }
@@ -557,7 +561,9 @@ bool BVMSimulator::executeInstruction()
 
         // 跳到函数入口（如调用指令）后补一次 pushCallFrame
         if (m_debugInfo && m_pc < m_bytecode.size()) {
-            const auto* func = m_debugInfo->getFunctionAtPC(m_pc);
+            const auto* func = m_debugInfo->getFunctionAtPC(
+                m_pc, getActiveBranchTrace()
+            );
             if (func && m_pc == func->startPC) {
                 bool alreadyInStack = false;
                 for (const auto& frame : m_callStack) {
@@ -597,7 +603,9 @@ bool BVMSimulator::executeInstruction()
 
         // 函数出口：m_pc 已自增，>= func->endPC 即视为执行完毕
         if (m_debugInfo && !m_callStack.empty()) {
-            const auto* func = m_debugInfo->getFunctionAtPC(currentPC);
+            const auto* func = m_debugInfo->getFunctionAtPC(
+                currentPC, getActiveBranchTrace()
+            );
             if (func && func->endPC > 0) {
                 if (m_pc >= func->endPC) {
                     if (!m_callStack.empty() &&
@@ -1878,10 +1886,15 @@ bool BVMSimulator::shouldBreakAtPC(size_t pc)
 
 void BVMSimulator::pushCallFrame(const std::string& funcName, size_t returnAddr)
 {
+    // A callee executes under every branch predicate that guarded its call
+    // site. Keep those outer predicates in the new frame; branch decisions
+    // made inside the callee then extend only its private copy.
+    BranchTrace inheritedBranchTrace = getActiveBranchTrace();
     CallFrame frame(
         funcName, returnAddr, getCurrentLocation(), m_mainStack.size(), m_pc
     );
     frame.frameId = m_nextFrameId++;
+    frame.branchTrace = std::move(inheritedBranchTrace);
 
     // 关联作用域信息（参考 Python Frame.f_locals）
     if (m_debugInfo) {

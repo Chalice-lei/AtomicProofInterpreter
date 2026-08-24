@@ -152,6 +152,9 @@ std::optional<VariableValue> VariableInspector::readVariable(
         m_debugInfo->getVariablesInScope(currentPC, branchTrace);
     const auto activeScope =
         m_debugInfo->getScopeAtPC(currentPC, branchTrace);
+    const auto* func = m_debugInfo->getFunctionAtPC(
+        currentPC, branchTrace
+    );
     const auto visibleIt = std::find_if(
         visibleVariables.begin(),
         visibleVariables.end(),
@@ -159,7 +162,95 @@ std::optional<VariableValue> VariableInspector::readVariable(
             return variable.name == varName;
         }
     );
-    if (activeScope && visibleIt == visibleVariables.end()) {
+    std::vector<const ScopeDebugInfo*> activeScopeChain;
+    for (auto current = activeScope;
+         current && current->type != ScopeType::GLOBAL;
+         current = current->parent.lock()) {
+        if (std::find(
+                activeScopeChain.begin(),
+                activeScopeChain.end(),
+                current.get()
+            ) != activeScopeChain.end()) {
+            break;
+        }
+        activeScopeChain.push_back(current.get());
+        if (current->type == ScopeType::FUNCTION) {
+            break;
+        }
+    }
+    const auto hasScopedBinding = [&](const std::string& name) {
+        for (const auto* current : activeScopeChain) {
+            if (std::any_of(
+                    current->variables.begin(),
+                    current->variables.end(),
+                    [&](const VariableDebugInfo& variable) {
+                        return variable.name == name;
+                    }
+                )) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const auto isScopeOnActiveChain = [&](ScopeId scopeId) {
+        return scopeId != INVALID_SCOPE_ID &&
+               std::any_of(
+                   activeScopeChain.begin(),
+                   activeScopeChain.end(),
+                   [&](const ScopeDebugInfo* scope) {
+                       return scope->scopeId == scopeId;
+                   }
+               );
+    };
+    const auto isCompatibilityParameter = [&](const std::string& name) {
+        return func && !hasScopedBinding(name) &&
+               std::any_of(
+                   func->parameters.begin(),
+                   func->parameters.end(),
+                   [&](const VariableDebugInfo& parameter) {
+                       return parameter.name == name &&
+                              parameter.isAvailableAtPC(currentPC);
+                   }
+               );
+    };
+    const auto isSameVisibleBinding = [&activeScopeChain](
+        const VariableDebugInfo& candidate,
+        const VariableDebugInfo& visible
+    ) {
+        if (candidate.scopeId != INVALID_SCOPE_ID &&
+            visible.scopeId != INVALID_SCOPE_ID) {
+            return candidate.scopeId == visible.scopeId;
+        }
+        if (candidate.isParameter != visible.isParameter ||
+            (!candidate.type.empty() && !visible.type.empty() &&
+             candidate.type != visible.type)) {
+            return false;
+        }
+        if (!candidate.scopeName.empty() && !visible.scopeName.empty() &&
+            candidate.scopeName != visible.scopeName) {
+            return false;
+        }
+        if (candidate.declLine > 0 && visible.declLine > 0) {
+            return candidate.declLine == visible.declLine &&
+                   candidate.declColumn == visible.declColumn;
+        }
+
+        // With incomplete legacy metadata, a name is safe only when the
+        // active lexical chain contains a single declaration for it.
+        size_t declarationCount = 0;
+        for (const auto* scope : activeScopeChain) {
+            declarationCount += static_cast<size_t>(std::count_if(
+                scope->variables.begin(),
+                scope->variables.end(),
+                [&](const VariableDebugInfo& variable) {
+                    return variable.name == visible.name;
+                }
+            ));
+        }
+        return declarationCount <= 1;
+    };
+    if (activeScope && visibleIt == visibleVariables.end() &&
+        !isCompatibilityParameter(varName)) {
         return std::nullopt;
     }
     if (!activeScope && !branchTrace.empty() &&
@@ -167,7 +258,6 @@ std::optional<VariableValue> VariableInspector::readVariable(
         return std::nullopt;
     }
 
-    const auto* func = m_debugInfo->getFunctionAtPC(currentPC);
     if (func) {
         SourceLocation loc =
             m_debugInfo->getSourceLocation(currentPC, branchTrace);
@@ -178,15 +268,26 @@ std::optional<VariableValue> VariableInspector::readVariable(
                 std::remove_if(
                     orderedVars.begin(),
                     orderedVars.end(),
-                    [&visibleVariables](const VariableDebugInfo& candidate) {
+                    [&](const VariableDebugInfo& candidate) {
+                        // A hidden outer binding still occupies a physical
+                        // stack slot. Remove only bindings owned by scopes
+                        // outside the active lexical chain.
+                        if (candidate.scopeId != INVALID_SCOPE_ID) {
+                            return !isScopeOnActiveChain(candidate.scopeId);
+                        }
+                        // Parameters remain physical stack slots even while
+                        // an inner declaration shadows their names.
+                        if (candidate.isParameter) {
+                            return false;
+                        }
                         return std::none_of(
                             visibleVariables.begin(),
                             visibleVariables.end(),
-                            [&candidate](const VariableDebugInfo& visible) {
+                            [&](const VariableDebugInfo& visible) {
                                 return visible.name == candidate.name &&
-                                       (visible.scopeId == candidate.scopeId ||
-                                        visible.scopeId == INVALID_SCOPE_ID ||
-                                        candidate.scopeId == INVALID_SCOPE_ID);
+                                       isSameVisibleBinding(
+                                           candidate, visible
+                                       );
                             }
                         );
                     }
@@ -194,19 +295,58 @@ std::optional<VariableValue> VariableInspector::readVariable(
                 orderedVars.end()
             );
         }
+        // An inactive sibling local can make the legacy projection non-empty
+        // before scope filtering and then disappear. Restore entry parameters,
+        // plus later live parameters when complete V2 lifetime metadata proves
+        // the entire parameter layout. Mixed legacy/V2 metadata is ambiguous.
+        const bool hasCompleteExplicitParameterLayout =
+            !func->parameters.empty() &&
+            std::all_of(
+                func->parameters.begin(),
+                func->parameters.end(),
+                [](const VariableDebugInfo& parameter) {
+                    return parameter.hasExplicitAvailability;
+                }
+            );
+        if (orderedVars.empty() &&
+            (currentPC == func->startPC ||
+             hasCompleteExplicitParameterLayout)) {
+            for (const auto& parameter : func->parameters) {
+                // Shadowing changes name resolution, not physical layout.
+                // Retain every live parameter slot so neighbouring offsets do
+                // not move when one parameter is hidden by an inner binding.
+                if (parameter.isAvailableAtPC(currentPC) &&
+                    (currentPC == func->startPC ||
+                     parameter.hasExplicitAvailability)) {
+                    orderedVars.push_back(parameter);
+                }
+            }
+        }
 
         if (!orderedVars.empty() && orderedVars.size() <= stack.size()) {
             size_t firstStackIndex = stack.size() - orderedVars.size();
             for (size_t i = 0; i < orderedVars.size(); ++i) {
-                if (orderedVars[i].name != varName) {
+                const auto& candidate = orderedVars[i];
+                if (candidate.name != varName) {
+                    continue;
+                }
+                const bool matchesVisibleBinding =
+                    visibleIt != visibleVariables.end() &&
+                    isSameVisibleBinding(candidate, *visibleIt);
+                const bool matchesCompatibilityParameter =
+                    visibleIt == visibleVariables.end() &&
+                    candidate.isParameter &&
+                    isCompatibilityParameter(candidate.name);
+                if (!matchesVisibleBinding &&
+                    !matchesCompatibilityParameter) {
                     continue;
                 }
                 size_t bottomIndex = firstStackIndex + i;
                 size_t depth = stack.size() - 1 - bottomIndex;
                 return readStackValue(
                     static_cast<int>(depth),
-                    orderedVars[i].name,
-                    orderedVars[i].type,
+                    candidate.name,
+                    candidate.type,
                     stack
                 );
             }
@@ -352,7 +492,9 @@ std::vector<VariableValue> VariableInspector::getLocalVariables(
 
     auto scope = m_debugInfo->getScopeAtPC(currentPC, branchTrace);
     if (!scope) {
-        const auto* function = m_debugInfo->getFunctionAtPC(currentPC);
+        const auto* function = m_debugInfo->getFunctionAtPC(
+            currentPC, branchTrace
+        );
         const auto location =
             m_debugInfo->getSourceLocation(currentPC, branchTrace);
         if (!function ||
@@ -390,11 +532,73 @@ std::vector<VariableValue> VariableInspector::getLocalVariables(
         return result;
     }
 
-    for (const auto& varInfo : scope->variables) {
+    std::vector<VariableDebugInfo> localVariables;
+    std::vector<std::string> visibleNames;
+    std::vector<const ScopeDebugInfo*> visitedScopes;
+
+    // Walk from the innermost lexical scope towards its function. Recording
+    // a name before checking its PC range preserves lexical shadowing: an
+    // expired inner binding must not reveal an outer binding with that name.
+    for (auto currentScope = scope;
+         currentScope && currentScope->type != ScopeType::GLOBAL;) {
+        if (std::find(
+                visitedScopes.begin(),
+                visitedScopes.end(),
+                currentScope.get()
+            ) != visitedScopes.end()) {
+            break;
+        }
+        visitedScopes.push_back(currentScope.get());
+
+        for (const auto& variable : currentScope->variables) {
+            if (std::find(
+                    visibleNames.begin(), visibleNames.end(), variable.name
+                ) != visibleNames.end()) {
+                continue;
+            }
+            visibleNames.push_back(variable.name);
+            if (variable.isAvailableAtPC(currentPC)) {
+                localVariables.push_back(variable);
+            }
+        }
+
+        if (currentScope->type == ScopeType::FUNCTION) {
+            break;
+        }
+        currentScope = currentScope->parent.lock();
+    }
+
+    // V2 duplicates parameters in the function scope. Keep the function
+    // table as a compatibility fallback for older producers, while applying
+    // the same shadowing and PC-availability rules.
+    if (scope->type != ScopeType::GLOBAL) {
+        if (const auto* function = m_debugInfo->getFunctionAtPC(
+                currentPC, branchTrace
+            )) {
+            for (const auto& parameter : function->parameters) {
+                if (std::find(
+                        visibleNames.begin(),
+                        visibleNames.end(),
+                        parameter.name
+                    ) != visibleNames.end()) {
+                    continue;
+                }
+                visibleNames.push_back(parameter.name);
+                if (parameter.isAvailableAtPC(currentPC)) {
+                    localVariables.push_back(parameter);
+                }
+            }
+        }
+    }
+
+    for (const auto& varInfo : localVariables) {
         auto varValue = readVariable(
             varInfo.name, stack, currentPC, branchTrace
         );
-        if (varValue) {
+        // Parameters are consumed as execution advances. Keep the existing
+        // locals contract by omitting consumed parameters while still
+        // exposing parameters that can be inspected at the current PC.
+        if (varValue && (!varInfo.isParameter || varValue->isValid)) {
             result.push_back(*varValue);
         }
     }

@@ -28,7 +28,15 @@ std::shared_ptr<ScopeDebugInfo> ScopeInspector::getCurrentScope(
 const FunctionDebugInfo*
 ScopeInspector::getCurrentFunction(size_t currentPC)
 {
-    return findFunctionAtPC(currentPC);
+    return getCurrentFunction(currentPC, BranchTrace());
+}
+
+const FunctionDebugInfo* ScopeInspector::getCurrentFunction(
+    size_t currentPC,
+    const BranchTrace& branchTrace
+)
+{
+    return findFunctionAtPC(currentPC, branchTrace);
 }
 
 std::vector<std::shared_ptr<ScopeDebugInfo>>
@@ -72,7 +80,9 @@ std::vector<VariableDebugInfo> ScopeInspector::getVisibleVariables(
     // V1 files may not duplicate parameters in the function scope. Retain that
     // fallback, but do not append all function locals: doing so leaks locals
     // belonging to an inactive branch.
-    if (const auto* function = getCurrentFunction(currentPC)) {
+    if (const auto* function = getCurrentFunction(
+            currentPC, branchTrace
+        )) {
         for (const auto& parameter : function->parameters) {
             if (!parameter.isAvailableAtPC(currentPC)) {
                 continue;
@@ -188,7 +198,9 @@ std::string ScopeInspector::getScopeDescription(
 )
 {
     std::ostringstream output;
-    if (const auto* function = getCurrentFunction(currentPC)) {
+    if (const auto* function = getCurrentFunction(
+            currentPC, branchTrace
+        )) {
         output << "函数: " << function->name << " ("
                << function->location.toString() << ")";
     } else {
@@ -218,7 +230,17 @@ std::shared_ptr<ScopeDebugInfo> ScopeInspector::findScopeAtPC(
 
 const FunctionDebugInfo* ScopeInspector::findFunctionAtPC(size_t pc)
 {
-    return m_debugInfo ? m_debugInfo->getFunctionAtPC(pc) : nullptr;
+    return findFunctionAtPC(pc, BranchTrace());
+}
+
+const FunctionDebugInfo* ScopeInspector::findFunctionAtPC(
+    size_t pc,
+    const BranchTrace& branchTrace
+)
+{
+    return m_debugInfo
+               ? m_debugInfo->getFunctionAtPC(pc, branchTrace)
+               : nullptr;
 }
 
 void ScopeInspector::collectVariablesFromScope(

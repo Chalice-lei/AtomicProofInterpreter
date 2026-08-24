@@ -32,6 +32,7 @@ const asyncPauseContract = path.join(
     "debugger_regression",
     "debug_async_pause.ct"
 );
+const asyncPauseArgument = JSON.stringify("a".repeat(16 * 1024));
 const runtimeErrorContract = path.join(
     repoRoot,
     "test",
@@ -43,6 +44,18 @@ const privateFunctionContract = path.join(
     "test",
     "debugger_regression",
     "debug_private_function_step.ct"
+);
+const branchCallTraceContract = path.join(
+    repoRoot,
+    "test",
+    "debugger_regression",
+    "debug_branch_call_trace.ct"
+);
+const branchTwoCalleesContract = path.join(
+    repoRoot,
+    "test",
+    "debugger_regression",
+    "debug_branch_two_callees_trace.ct"
 );
 
 async function waitForCondition(predicate, message, timeoutMs = 3000)
@@ -146,11 +159,12 @@ class JsonlClient
         });
     }
 
-    event(name)
+    event(name, timeoutMs = 5000)
     {
         return this.waitFor(
             (message) => message.type === "event" && message.event === name,
-            `event ${name}`
+            `event ${name}`,
+            timeoutMs
         );
     }
 
@@ -404,6 +418,141 @@ test("真实 JSONL 返回完整调用栈、帧变量并拒绝未知表达式", a
     await client.disconnect();
 });
 
+test("真实 JSONL 私有函数继承调用点分支并解析对应源码与局部变量", async (t) => {
+    const clients = [];
+    t.after(async () => {
+        await Promise.all(clients.map((client) => client.cleanup()));
+    });
+
+    for (const [value, expectedLine] of [["1", 5], ["0", 7]]) {
+        const client = new JsonlClient([
+            "debug-server",
+            branchCallTraceContract,
+            "test_branch_call_trace",
+            "1",
+            value
+        ]);
+        clients.push(client);
+        await client.event("ready");
+
+        const breakpointResponse = await client.request("setBreakpoints", {
+            source: {path: branchCallTraceContract},
+            breakpoints: [{line: 5}, {line: 7}]
+        });
+        assert.strictEqual(
+            breakpointResponse.success,
+            true,
+            breakpointResponse.message
+        );
+        assert(
+            breakpointResponse.body.breakpoints.every(
+                (breakpoint) => breakpoint.verified
+            )
+        );
+
+        const continued = await client.request("continue");
+        assert.strictEqual(continued.success, true, continued.message);
+        await client.event("continued");
+        const stopped = await client.event("stopped");
+        assert.strictEqual(stopped.body.reason, "breakpoint");
+        assert.strictEqual(
+            stopped.body.snapshot.source.line,
+            expectedLine
+        );
+
+        const stackTrace = await client.request("stackTrace");
+        assert.strictEqual(stackTrace.success, true, stackTrace.message);
+        assert.deepStrictEqual(
+            stackTrace.body.frames.map((frame) => frame.name),
+            ["_callee", "test_branch_call_trace"]
+        );
+        const calleeFrame = stackTrace.body.frames[0];
+        const locals = await client.request("variables", {
+            scope: "locals",
+            frameId: calleeFrame.id
+        });
+        assert.strictEqual(locals.success, true, locals.message);
+        const inspectedX = locals.body.variables.find(
+            (variable) => variable.name === "x"
+        );
+        assert(inspectedX);
+        assert.strictEqual(inspectedX.value, value);
+
+        const evaluated = await client.request("evaluate", {
+            expression: "x",
+            frameId: calleeFrame.id
+        });
+        assert.strictEqual(evaluated.success, true, evaluated.message);
+        assert.strictEqual(evaluated.body.result, value);
+        await client.disconnect();
+    }
+});
+
+test("真实 JSONL 合并私有函数按分支保留帧身份与参数", async (t) => {
+    const clients = [];
+    t.after(async () => {
+        await Promise.all(clients.map((client) => client.cleanup()));
+    });
+
+    for (const [flag, expectedFunction, expectedValue] of [
+        ["1", "_alpha", "5"],
+        ["0", "_beta", "4"]
+    ]) {
+        const client = new JsonlClient([
+            "debug-server",
+            branchTwoCalleesContract,
+            "test_branch_two_callees",
+            flag
+        ]);
+        clients.push(client);
+        await client.event("ready");
+
+        for (let stepIndex = 0; stepIndex < 5; stepIndex += 1) {
+            const step = await client.request("stepIn");
+            assert.strictEqual(step.success, true, step.message);
+            const stopped = await client.event("stopped");
+            assert.strictEqual(stopped.body.reason, "step");
+        }
+
+        const stackTrace = await client.request("stackTrace");
+        assert.strictEqual(stackTrace.success, true, stackTrace.message);
+        assert.strictEqual(
+            stackTrace.body.frames[0].name,
+            expectedFunction
+        );
+        const currentFrame = stackTrace.body.frames[0];
+        const instruction = await client.request("variables", {
+            scope: "instruction",
+            frameId: currentFrame.id
+        });
+        assert.strictEqual(instruction.success, true, instruction.message);
+        const functionVariable = instruction.body.variables.find(
+            (variable) => variable.name === "function"
+        );
+        assert(functionVariable);
+        assert.strictEqual(functionVariable.value, expectedFunction);
+
+        const locals = await client.request("variables", {
+            scope: "locals",
+            frameId: currentFrame.id
+        });
+        assert.strictEqual(locals.success, true, locals.message);
+        const value = locals.body.variables.find(
+            (variable) => variable.name === "value"
+        );
+        assert(value);
+        assert.strictEqual(value.value, expectedValue);
+
+        const evaluated = await client.request("evaluate", {
+            expression: "value",
+            frameId: currentFrame.id
+        });
+        assert.strictEqual(evaluated.success, true, evaluated.message);
+        assert.strictEqual(evaluated.body.result, expectedValue);
+        await client.disconnect();
+    }
+});
+
 test("真实 JSONL 非零函数入口在 ready 阶段返回匹配的顶层帧", async (t) => {
     const client = new JsonlClient([
         "debug-server",
@@ -451,10 +600,11 @@ test("真实 JSONL continue 可被并发 pause 中断且不会先终止", async 
     const client = new JsonlClient([
         "debug-server",
         asyncPauseContract,
-        "test_async_pause"
-    ], 20000);
+        "test_async_pause",
+        asyncPauseArgument
+    ], 60000);
     t.after(() => client.cleanup());
-    await client.event("ready");
+    await client.event("ready", 60000);
 
     const continueSeq = client.seq++;
     const inspectSeq = client.seq++;
@@ -536,8 +686,42 @@ test("真实 Live DAP Adapter 连接真实解释器并支持 terminate", async (
         breakpoints: [{line: 7}]
     })).breakpoints;
     assert.strictEqual(breakpoints[0].verified, true);
-    assertSuccess(assert, await client.request("stepIn"));
-    assertSuccess(assert, await client.request("next"));
+    let stoppedCount = client.events("stopped").length;
+    let messageStart = client.messages.length;
+    let response = await client.request("stepIn");
+    assertSuccess(assert, response);
+    await waitForCondition(
+        () => client.events("stopped").length > stoppedCount,
+        "stepIn did not emit stopped"
+    );
+    let commandMessages = client.messages.slice(messageStart);
+    let responseIndex = commandMessages.indexOf(response);
+    let stoppedIndex = commandMessages.findIndex(
+        (message) => message.type === "event" &&
+            message.event === "stopped" && message.body.reason === "step"
+    );
+    assert(
+        responseIndex >= 0 && responseIndex < stoppedIndex,
+        "stepIn response must precede its stopped event"
+    );
+    stoppedCount = client.events("stopped").length;
+    messageStart = client.messages.length;
+    response = await client.request("next");
+    assertSuccess(assert, response);
+    await waitForCondition(
+        () => client.events("stopped").length > stoppedCount,
+        "next did not emit stopped"
+    );
+    commandMessages = client.messages.slice(messageStart);
+    responseIndex = commandMessages.indexOf(response);
+    stoppedIndex = commandMessages.findIndex(
+        (message) => message.type === "event" &&
+            message.event === "stopped" && message.body.reason === "step"
+    );
+    assert(
+        responseIndex >= 0 && responseIndex < stoppedIndex,
+        "next response must precede its stopped event"
+    );
     const scopes = assertSuccess(assert, await client.request("scopes", {frameId: 1})).scopes;
     assert(scopes.some((scope) => scope.name === "Main Stack"));
     assert.strictEqual(

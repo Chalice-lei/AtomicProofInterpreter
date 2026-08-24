@@ -695,6 +695,7 @@ private:
         size_t pc = 0;
         StackState mainStack;
         StackState altStack;
+        BranchTrace branchTrace;
         bool current = true;
     };
 
@@ -715,6 +716,7 @@ private:
             context.pc = m_vm->getPC();
             context.mainStack = m_vm->getMainStack();
             context.altStack = m_vm->getAltStack();
+            context.branchTrace = m_vm->getActiveBranchTrace();
             return context;
         }
 
@@ -739,11 +741,13 @@ private:
             context.pc = m_vm->getPC();
             context.mainStack = m_vm->getMainStack();
             context.altStack = m_vm->getAltStack();
+            context.branchTrace = m_vm->getActiveBranchTrace();
         } else {
             context.current = false;
             context.pc = selected->suspendedPC;
             context.mainStack.restore(selected->suspendedMainStack);
             context.altStack.restore(selected->suspendedAltStack);
+            context.branchTrace = selected->branchTrace;
         }
         return context;
     }
@@ -1044,7 +1048,10 @@ private:
         const auto [opcode, operand] = parseInstructionText(instruction);
         const FunctionDebugInfo* function = m_compileResult.debugInfo
                                                 ? m_compileResult.debugInfo
-                                                      ->getFunctionAtPC(m_vm->getPC())
+                                                      ->getFunctionAtPC(
+                                                          m_vm->getPC(),
+                                                          m_vm->getActiveBranchTrace()
+                                                      )
                                                 : nullptr;
         const json lineInstructions = currentLineInstructions(
             location,
@@ -1094,7 +1101,10 @@ private:
         json body = snapshot();
         const SourceLocation location = m_compileResult.debugInfo
                                             ? m_compileResult.debugInfo
-                                                  ->getSourceLocation(context.pc)
+                                                  ->getSourceLocation(
+                                                      context.pc,
+                                                      context.branchTrace
+                                                  )
                                             : SourceLocation();
         const std::string instruction =
             context.pc < m_compileResult.bytecodeInstructions.size()
@@ -1103,7 +1113,10 @@ private:
         const auto [opcode, operand] = parseInstructionText(instruction);
         const FunctionDebugInfo* function = m_compileResult.debugInfo
                                                 ? m_compileResult.debugInfo
-                                                      ->getFunctionAtPC(context.pc)
+                                                      ->getFunctionAtPC(
+                                                          context.pc,
+                                                          context.branchTrace
+                                                      )
                                                 : nullptr;
         const json lineInstructions = currentLineInstructions(
             location,
@@ -1152,7 +1165,8 @@ private:
                 scope == "locals"
                     ? inspector->getLocalVariables(
                           context->mainStack,
-                          context->pc
+                          context->pc,
+                          context->branchTrace
                       )
                     : inspector->getGlobalVariables(
                           context->mainStack,
@@ -1432,7 +1446,8 @@ private:
         const EvaluationResult evaluated = evaluator->evaluate(
             expr,
             context->mainStack,
-            context->pc
+            context->pc,
+            context->branchTrace
         );
         if (!evaluated.success) {
             result["success"] = false;

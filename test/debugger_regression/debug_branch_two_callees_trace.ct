@@ -1,0 +1,19 @@
+# Debugger regression: merged private functions retain branch-specific identity.
+Contract DebugBranchTwoCalleesTrace:
+    def _alpha(value: int):
+        alpha_kept: int = value + 1
+        return alpha_kept
+
+    def _beta(value: int):
+        beta_kept: int = value + 1
+        return beta_kept
+
+    def test_branch_two_callees(flag: int):
+        result: int = 0
+        if flag.Clone() > 0:
+            then_only: int = 4
+            result = _alpha(then_only + flag.Clone())
+        else:
+            else_only: int = 4
+            result = _beta(else_only + flag.Clone())
+        Return(result)

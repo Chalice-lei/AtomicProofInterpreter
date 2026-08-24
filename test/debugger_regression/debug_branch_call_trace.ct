@@ -1,0 +1,15 @@
+# Debugger regression: a callee inherits branch predicates from its call site.
+Contract DebugBranchCallTrace:
+    def _callee(x: int):
+        if x.Clone() > 0:
+            NumEqualVerify(x.Clone(), 1)
+        else:
+            NumEqualVerify(x.Clone(), 0)
+        Delete(x)
+
+    def test_branch_call_trace(flag: bool, x: int):
+        if flag:
+            _callee(x)
+        else:
+            Delete(x)
+        Return(1)
