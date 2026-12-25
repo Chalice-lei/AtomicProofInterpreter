@@ -25,4 +25,4 @@ Check the following behavior.
 - `print` and `locals` should show the correct values for variables near the stack top.
 - `step`, `next`, and function breakpoints should behave sensibly around private functions.
 - Branch and loop body lines should remain breakable after bytecode optimization.
-- `tools/vscode_stack_visualizer` should open stack trace JSON in a VS Code Webview and show pushed, popped, and main/alt moved values.
+- Open the stack trace JSON in the AtomicProof Debugger extension for VS Code and check which values were pushed, popped or moved between the main and alt stacks.
