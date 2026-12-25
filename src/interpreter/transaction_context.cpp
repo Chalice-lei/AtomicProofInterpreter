@@ -13,7 +13,7 @@
 #include <nlohmann/json.hpp>
 
 #include "../crypto/hash_utils.h"
-#include "../util/string_utils.h"
+#include "util/string_utils.h"
 #include "runtime_codec.h"
 
 namespace apc_interpreter
@@ -27,7 +27,11 @@ using runtime_codec::bytesToHex;
 using runtime_codec::serializeScriptNum;
 using runtime_codec::toLower;
 using runtime_codec::trim;
-using apc::util::startsWith;
+
+bool startsWith(const std::string& value, const std::string& prefix)
+{
+    return value.rfind(prefix, 0) == 0;
+}
 
 std::string normalizeName(const std::string& value)
 {

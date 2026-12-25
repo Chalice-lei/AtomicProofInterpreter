@@ -6,10 +6,10 @@
 #include <string>
 #include <vector>
 
-#include "../compiler/compiler_driver.h"
+#include "compiler_driver.h"
 
 #ifdef ENABLE_DEBUGGER
-#include "../debugger/vm/stack_state.h"
+#include "debugger/vm/stack_state.h"
 #endif
 
 namespace apc::repl

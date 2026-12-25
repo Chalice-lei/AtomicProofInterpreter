@@ -6,18 +6,22 @@
 #include <regex>
 #include <sstream>
 
-#include "../util/string_utils.h"
+#include "util/string_utils.h"
 
 #ifdef ENABLE_DEBUGGER
-#include "../debugger/vm/bvm_simulator.h"
+#include "debugger/vm/bvm_simulator.h"
 #endif
 
 namespace apc::repl
 {
 namespace
 {
-using apc::util::startsWith;
-using apc::util::trim;
+using apc::strings::trim;
+
+bool startsWith(const std::string& value, const std::string& prefix)
+{
+    return value.rfind(prefix, 0) == 0;
+}
 
 size_t countNewlines(const std::string& text)
 {

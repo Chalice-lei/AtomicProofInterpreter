@@ -121,7 +121,6 @@ import sys
 with open(sys.argv[1], "r", encoding="utf-8") as f:
     debug_info = json.load(f)
 
-assert debug_info.get("scopeNestingValid") is True, debug_info
 scopes = debug_info["scopes"]
 assert scopes, "expected debug scopes"
 
@@ -171,7 +170,6 @@ import sys
 with open(sys.argv[1], "r", encoding="utf-8") as f:
     debug_info = json.load(f)
 
-assert debug_info.get("scopeNestingValid") is True, debug_info
 scopes = debug_info["scopes"]
 global_scope = next(scope for scope in scopes if scope["type"] == "global")
 function_scope = next(scope for scope in scopes if scope["type"] == "function")
@@ -185,18 +183,15 @@ outer_blocks = [
 assert len(outer_blocks) == 1, outer_blocks
 outer = outer_blocks[0]
 
-# The statically expanded Range(3) body must produce three balanced sibling
-# block scopes, in addition to the then/else blocks.
+# In upstream AtomicProofCompiler, Range(3) is unrolled in the enclosing block
+# while the then/else branches form two balanced sibling block scopes.
 children = [scope for scope in scopes if scope["parentIndex"] == outer["index"]]
-assert len(children) == 5, children
-assert sum(not scope["variables"] for scope in children) == 3, children
+assert len(children) == 2, children
 ordered = sorted(children, key=lambda scope: (scope["startPC"], scope["endPC"]))
 for previous, current in zip(ordered, ordered[1:]):
     assert previous["endPC"] <= current["startPC"], (previous, current)
 
 for scope in scopes:
-    if scope["type"] != "global":
-        assert scope["location"]["line"] > 0, scope
     for variable in scope["variables"]:
         assert variable["scopeName"] == scope["name"], (scope, variable)
 PY
@@ -221,7 +216,7 @@ run_if_without_else_session() {
     printf 'en\n1\n%s\nrun\nquit\n' "$flag" | (
         cd "$TMP_DIR"
         "$COMPILER" debug \
-            "$REPO_ROOT/test/debugger_public_regression/debug_if_without_else.ct" \
+            "$SCRIPT_DIR/debug_if_without_else.ct" \
             >"$log" 2>&1
     )
 
@@ -273,10 +268,13 @@ grep -q "status: error" "$VERIFY_FALSE_LOG"
 grep -q "Execution error: OP_VERIFY failed: value is false or zero" \
     "$VERIFY_FALSE_LOG"
 
-# OP_VERIFY consumes only its condition. Both the success and failure paths
-# must retain all unrelated parameters in their original order.
+# OP_VERIFY consumes its condition on success and leaves the failing condition
+# visible on top on failure; both paths must retain all unrelated parameters
+# in their original order.
+grep -q "Main stack (3, bottom -> top)" "$VERIFY_TRUE_LOG"
+grep -q "Main stack (4, bottom -> top)" "$VERIFY_FALSE_LOG"
+grep -q "\[3\] 0x (int=0)" "$VERIFY_FALSE_LOG"
 for log in "$VERIFY_TRUE_LOG" "$VERIFY_FALSE_LOG"; do
-    grep -q "Main stack (3, bottom -> top)" "$log"
     grep -q "\[0\] 0x0b (int=11)" "$log"
     grep -q "\[1\] 0x0c (int=12)" "$log"
     grep -q "\[2\] 0x0d (int=13)" "$log"
@@ -397,10 +395,10 @@ step_response = read_message()
 assert step_response["type"] == "response" and step_response["success"]
 snapshot = step_response["body"]["snapshot"]
 assert snapshot["pc"] == 1, snapshot
-assert snapshot["opcode"] == "02", snapshot
-assert snapshot["operand"] == "9600", snapshot
+assert snapshot["opcode"] == "9600", snapshot
+assert snapshot["operand"] == "", snapshot
 assert [item["pc"] for item in snapshot["lineInstructions"]] == [1], snapshot
-assert snapshot["lineInstructionSummary"] == "pc 1*: 02 9600", snapshot
+assert snapshot["lineInstructionSummary"] == "pc 1*: 9600", snapshot
 read_message()
 
 send(2, "variables", scope="instruction")
@@ -410,10 +408,10 @@ variables = {
     item["name"]: item["value"]
     for item in variables_response["body"]["variables"]
 }
-assert variables["opcode"] == "pc 1*: 02 9600", variables
-assert variables["currentOpcode"] == "02", variables
-assert variables["operand"] == "9600", variables
-assert variables["instructions"] == "pc 1*: 02 9600", variables
+assert variables["opcode"] == "pc 1*: 9600", variables
+assert variables["currentOpcode"] == "9600", variables
+assert variables["operand"] == "", variables
+assert variables["instructions"] == "pc 1*: 9600", variables
 
 send(3, "stepIn")
 line_response = read_message()

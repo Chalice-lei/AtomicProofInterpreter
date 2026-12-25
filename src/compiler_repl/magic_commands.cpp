@@ -10,19 +10,19 @@
 #include <optional>
 #include <sstream>
 
-#include "../util/string_utils.h"
+#include "util/string_utils.h"
 
 #ifdef ENABLE_DEBUGGER
-#include "../debugger/breakpoint/breakpoint_manager.h"
-#include "../debugger/interface/cli_debugger.h"
-#include "../debugger/vm/bvm_simulator.h"
+#include "debugger/breakpoint/breakpoint_manager.h"
+#include "debugger/interface/cli_debugger.h"
+#include "debugger/vm/bvm_simulator.h"
 #endif
 
 namespace apc::repl
 {
 namespace
 {
-using apc::util::trim;
+using apc::strings::trim;
 
 std::pair<std::string, std::string> splitCommand(const std::string& line)
 {

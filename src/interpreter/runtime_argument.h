@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-#include "../ast/ast.h"
+#include "ast/ast.h"
 #include "runtime_value.h"
 
 namespace apc_interpreter

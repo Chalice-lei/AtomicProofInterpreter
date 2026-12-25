@@ -16,7 +16,7 @@
 #endif
 
 #include "repl_session.h"
-#include "../util/string_utils.h"
+#include "util/string_utils.h"
 
 #ifdef APC_ENABLE_READLINE
 extern "C" {
@@ -65,7 +65,7 @@ char** attemptedCompletion(const char* text, int, int)
 }
 #endif
 
-using apc::util::trim;
+using apc::strings::trim;
 
 bool isExitCommand(const std::string& command)
 {

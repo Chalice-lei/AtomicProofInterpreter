@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/../.." && pwd)
 COMPILER=${1:-${APC_COMPILER:-"$REPO_ROOT/build/bin/utxo_Interpreter"}}
-export APC_STDLIB_PATH=${APC_STDLIB_PATH:-"$REPO_ROOT/stdlib"}
+export APC_STDLIB_PATH=${APC_STDLIB_PATH:-"$REPO_ROOT/../AtomicProofCompiler/stdlib"}
 
 if [[ ! -x "$COMPILER" ]]; then
     echo "Compiler not found or not executable: $COMPILER" >&2

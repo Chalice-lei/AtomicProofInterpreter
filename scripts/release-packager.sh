@@ -94,11 +94,13 @@ prepare_release_structure() {
     # 复制可执行文件到 bin/
     cp "$BUILD_DIR/bin/$EXECUTABLE_NAME" "$pkg_dir/bin/"
 
+    local stdlib_src="${APC_STDLIB_PATH:-$PROJECT_ROOT/../AtomicProofCompiler/stdlib}"
+
     # 复制模板库到 share/apc/stdlib/ (运行期通过 <exe_dir>/../share/apc/stdlib 命中)
-    if [[ -d "$PROJECT_ROOT/stdlib" ]]; then
-        cp -r "$PROJECT_ROOT/stdlib" "$pkg_dir/share/apc/stdlib"
+    if [[ -d "$stdlib_src" ]]; then
+        cp -r "$stdlib_src" "$pkg_dir/share/apc/stdlib"
     else
-        log_warning "stdlib 目录不存在: $PROJECT_ROOT/stdlib (发布包将不含模板库)"
+        log_warning "stdlib 目录不存在: $stdlib_src (发布包将不含模板库)"
     fi
 
     # 复制文档（如果存在且未禁用）
@@ -271,11 +273,13 @@ create_deb_package() {
     cp "$BUILD_DIR/bin/$EXECUTABLE_NAME" "$deb_dir/usr/local/bin/"
     chmod +x "$deb_dir/usr/local/bin/$EXECUTABLE_NAME"
 
+    local stdlib_src="${APC_STDLIB_PATH:-$PROJECT_ROOT/../AtomicProofCompiler/stdlib}"
+
     # 复制模板库
-    if [[ -d "$PROJECT_ROOT/stdlib" ]]; then
-        cp -r "$PROJECT_ROOT/stdlib" "$deb_dir/usr/local/share/apc/stdlib"
+    if [[ -d "$stdlib_src" ]]; then
+        cp -r "$stdlib_src" "$deb_dir/usr/local/share/apc/stdlib"
     else
-        log_warning "stdlib 目录不存在, deb 包将不含模板库"
+        log_warning "stdlib 目录不存在: $stdlib_src, deb 包将不含模板库"
     fi
     
     # 创建控制文件

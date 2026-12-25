@@ -7,7 +7,7 @@
 #include <sstream>
 #include <utility>
 
-#include "../util/string_utils.h"
+#include "util/string_utils.h"
 #include "runtime_error.h"
 
 namespace apc_interpreter::runtime_codec
@@ -15,12 +15,12 @@ namespace apc_interpreter::runtime_codec
 
 std::string trim(std::string value)
 {
-    return apc::util::trim(std::move(value));
+    return apc::strings::trim(value);
 }
 
 std::string toLower(std::string value)
 {
-    return apc::util::toLower(std::move(value));
+    return apc::strings::toLower(value);
 }
 
 std::vector<uint8_t> serializeScriptNum(int64_t value)

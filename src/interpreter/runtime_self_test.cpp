@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-#include "../ast/ast.h"
+#include "ast/ast.h"
 #include "environment.h"
 #include "runtime_context.h"
 #include "runtime_error.h"

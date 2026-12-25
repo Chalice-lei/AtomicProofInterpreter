@@ -8,35 +8,28 @@
 #include <string>
 #include <vector>
 
-#include "src/compiler/bytecode_pipeline.h"
-#include "src/compiler/frontend_pipeline.h"
+#include "config/config_manager.h"
+#include "error/error_manager.h"
+#include "log/logger.h"
+#include "pass/compiler_pipeline.h"
 #include "src/compiler_repl/repl_frontend.h"
-#include "src/config/config_manager.h"
-#include "src/error/error_manager.h"
-#include "src/log/logger.h"
-#include "src/pass/pass_context.h"
 #include "src/interpreter/ast_interpreter.h"
 #include "src/interpreter/ast_self_test.h"
+#include "src/interpreter/cli_help.h"
 #include "src/interpreter/function_selection.h"
 #include "src/interpreter/parameter_schema.h"
 #include "src/interpreter/runtime_argument.h"
 #include "src/interpreter/runtime_self_test.h"
 #include "src/interpreter/transaction_context.h"
 #include "src/repl/repl_shell.h"
-#include "src/util/help.h"
 
 #ifdef ENABLE_DEBUGGER
 #include <nlohmann/json.hpp>
 
-#include "src/bytecode/script_decoder.h"
-#include "src/debugger/breakpoint/breakpoint_manager.h"
-#include "src/debugger/core/debugger_core.h"
-#include "src/debugger/info/debug_info.h"
-#include "src/debugger/interface/cli_debugger.h"
-#include "src/debugger/protocol/live_debug_server.h"
-#include "src/debugger/vm/bvm_simulator.h"
-#include "src/debugger/vm/stack_argument.h"
+#include "debugger/interface/debugger_session.h"
+#include "debugger/protocol/live_debug_server.h"
 #include "src/interpreter/bytecode_runner.h"
+#include "src/interpreter/transaction_data_loader.h"
 #endif
 
 std::map<std::string, LogLevel> logLevelMap =
@@ -125,7 +118,7 @@ CommandLineArgs parseCommandLineArgs(int argc, char* argv[])
 #endif
 
     if (argc < 2) {
-        Help::showUsage(argv[0]);
+        apc_interpreter::cli_help::showUsage(argv[0]);
         exit(1);
     }
 
@@ -134,7 +127,7 @@ CommandLineArgs parseCommandLineArgs(int argc, char* argv[])
 
     auto showErrorAndExit = [&](const std::string& message) {
         std::cerr << "Error: " << message << std::endl;
-        Help::showUsage(argv[0]);
+        apc_interpreter::cli_help::showUsage(argv[0]);
         exit(1);
     };
 
@@ -261,11 +254,11 @@ CommandLineArgs parseCommandLineArgs(int argc, char* argv[])
         std::string arg = argv[i];
 
         if (arg == "-h" || arg == "--help") {
-            Help::showUsage(argv[0]);
+            apc_interpreter::cli_help::showUsage(argv[0]);
             exit(0);
         }
         else if (arg == "-v" || arg == "--version") {
-            Help::showVersion();
+            apc_interpreter::cli_help::showVersion();
             exit(0);
         }
         else if (mode == CommandLineMode::None &&
@@ -532,7 +525,7 @@ CommandLineArgs parseCommandLineArgs(int argc, char* argv[])
             !hasCtExtension(args.filename)) {
             std::cerr << "Error: REPL startup file must be in .ct format, current file: '"
                       << args.filename << "'" << std::endl;
-            Help::showUsage(argv[0]);
+            apc_interpreter::cli_help::showUsage(argv[0]);
             exit(1);
         }
         return args;
@@ -540,14 +533,14 @@ CommandLineArgs parseCommandLineArgs(int argc, char* argv[])
 
     if (args.filename.empty()) {
         std::cerr << "Error: No input file specified" << std::endl;
-        Help::showUsage(argv[0]);
+        apc_interpreter::cli_help::showUsage(argv[0]);
         exit(1);
     }
 
     if (!hasCtExtension(args.filename)) {
         std::cerr << "Error: File must be in .ct format, current file: '"
                   << args.filename << "'" << std::endl;
-        Help::showUsage(argv[0]);
+        apc_interpreter::cli_help::showUsage(argv[0]);
         exit(1);
     }
 
@@ -555,693 +548,6 @@ CommandLineArgs parseCommandLineArgs(int argc, char* argv[])
 }
 
 #ifdef ENABLE_DEBUGGER
-static apc_debug::StackElement
-parseOneInput(const std::string& input, const std::string& fieldType)
-{
-    const auto result =
-        apc_debug::parseStackArgumentValueDetailed(input, fieldType);
-
-    switch (result.status) {
-        case apc_debug::StackArgumentStatus::Parsed:
-            std::cout << "  已设置: " << result.value.toHexString(true);
-            if (result.convertedAddress) {
-                std::cout << " (address -> pubkeyhash)";
-            }
-            std::cout << std::endl;
-            break;
-        case apc_debug::StackArgumentStatus::DefaultEmpty:
-            std::cout << "  使用默认值: " << result.value.toHexString(true)
-                      << std::endl;
-            break;
-        case apc_debug::StackArgumentStatus::InvalidAddress:
-            std::cerr << "警告: 地址格式无效，使用默认值" << std::endl;
-            std::cout << "  使用默认值: " << result.value.toHexString(true)
-                      << std::endl;
-            break;
-        case apc_debug::StackArgumentStatus::InvalidHex:
-            std::cerr << "警告: 无效的十六进制格式，使用默认值" << std::endl;
-            std::cout << "  使用默认值: " << result.value.toHexString(true)
-                      << std::endl;
-            break;
-        case apc_debug::StackArgumentStatus::InvalidNumber:
-            std::cerr << "警告: 无法解析输入，使用默认值" << std::endl;
-            std::cout << "  使用默认值: " << result.value.toHexString(true)
-                      << std::endl;
-            break;
-    }
-    return result.value;
-}
-
-// structsJson 用于结构体按字段提示, 可空.
-bool promptForFunctionParameters(
-    std::shared_ptr<apc_debug::DebugInfo> debugInfo,
-    apc_debug::StackState& mainStack,
-    const nlohmann::json* structsJson,
-    size_t* outSelectedStartPC,
-    size_t* outSelectedEndPC,
-    bool useEnglishUI
-)
-{
-    if (!debugInfo || debugInfo->functions.empty()) {
-        if (useEnglishUI) {
-            std::cout << "Warning: no function info found (debug_info empty)"
-                      << std::endl;
-        } else {
-            std::cout << "警告: 未找到函数信息（debug_info 为空或无函数）"
-                      << std::endl;
-        }
-        return false;
-    }
-
-    if (outSelectedStartPC) {
-        *outSelectedStartPC = 0;
-    }
-    if (outSelectedEndPC) {
-        *outSelectedEndPC = 0;
-    }
-
-    nlohmann::json functionsArray = nlohmann::json::array();
-    for (const auto& [name, func] : debugInfo->functions) {
-        nlohmann::json funcObj;
-        funcObj["name"] = func.name;
-        funcObj["type"] = func.isPublic ? "public" : "private";
-        nlohmann::json paramsArray = nlohmann::json::array();
-        for (const auto& p : func.parameters) {
-            nlohmann::json paramObj;
-            paramObj["name"] = p.name;
-            paramObj["type"] = p.type;
-            paramsArray.push_back(paramObj);
-        }
-        funcObj["params"] = paramsArray;
-        functionsArray.push_back(funcObj);
-    }
-    const auto& functions = functionsArray;
-    if (functions.empty()) {
-        if (useEnglishUI) {
-            std::cout << "Warning: no functions available for debugging"
-                      << std::endl;
-        } else {
-            std::cout << "警告: 没有可调试的函数" << std::endl;
-        }
-        return false;
-    }
-
-    const nlohmann::json* structsArray = (structsJson && structsJson->is_array()
-                                         )
-                                             ? structsJson
-                                             : nullptr;
-
-    std::cout << "\n=====================================" << std::endl;
-    if (useEnglishUI) {
-        std::cout << "Functions available for debugging:" << std::endl;
-    } else {
-        std::cout << "可调试的函数列表:" << std::endl;
-    }
-    std::cout << "=====================================" << std::endl;
-
-    for (size_t i = 0; i < functions.size(); ++i) {
-        const auto& func = functions[i];
-        std::string funcName = func.value("name", "未知函数");
-        std::string funcType = func.value("type", "unknown");
-        int paramCount = func.contains("params") ? func["params"].size() : 0;
-
-        if (useEnglishUI) {
-            std::cout << "[" << (i + 1) << "] " << funcName << " (" << funcType
-                      << ", " << paramCount << " param(s))" << std::endl;
-        } else {
-            std::cout << "[" << (i + 1) << "] " << funcName << " (" << funcType
-                      << ", " << paramCount << " 个参数)" << std::endl;
-        }
-    }
-
-    if (useEnglishUI) {
-        std::cout << "\nPlease select function to debug (enter index 1-"
-                  << functions.size()
-                  << ", or press Enter to skip): ";
-    } else {
-        std::cout << "\n请选择要调试的函数 (输入编号 1-" << functions.size()
-                  << ", 或直接回车跳过): ";
-    }
-    std::string choice;
-    std::getline(std::cin, choice);
-    choice = trimAsciiWhitespace(choice);
-
-    size_t selectedIndex = 0;
-    while (true) {
-        // 空输入: 为所有公有函数依次输入参数
-        if (choice.empty()) {
-            if (useEnglishUI) {
-                std::cout << "\nNo specific function selected, will debug the "
-                             "entire file."
-                          << std::endl;
-                std::cout
-                    << "You need to provide initial parameters for all public "
-                       "functions."
-                    << std::endl;
-            } else {
-                std::cout << "\n未选择特定函数，将调试整个代码文件。" << std::endl;
-                std::cout << "需要为所有公有函数提供参数初始值。" << std::endl;
-            }
-
-            std::vector<size_t> publicFunctionIndices;
-            for (size_t i = 0; i < functions.size(); ++i) {
-                const auto& func = functions[i];
-                std::string funcType = func.value("type", "unknown");
-                if (funcType == "public") {
-                    publicFunctionIndices.push_back(i);
-                }
-            }
-
-            if (publicFunctionIndices.empty()) {
-                if (useEnglishUI) {
-                    std::cout
-                        << "No public functions found, skipping parameter "
-                           "input."
-                        << std::endl;
-                } else {
-                    std::cout << "没有找到公有函数，跳过参数输入。" << std::endl;
-                }
-                return false;
-            }
-
-            std::cout << "\n=====================================" << std::endl;
-            if (useEnglishUI) {
-                std::cout << "Found " << publicFunctionIndices.size()
-                          << " public function(s)" << std::endl;
-            } else {
-                std::cout << "找到 " << publicFunctionIndices.size()
-                          << " 个公有函数" << std::endl;
-            }
-            std::cout << "=====================================" << std::endl;
-
-            std::vector<apc_debug::StackElement> allParamElements;
-
-            for (size_t funcIdx : publicFunctionIndices) {
-                const auto& func = functions[funcIdx];
-                std::string funcName = func.value("name", "未知函数");
-
-                if (useEnglishUI) {
-                    std::cout << "\n----- Function: " << funcName << " -----"
-                              << std::endl;
-                } else {
-                    std::cout << "\n----- 函数: " << funcName << " -----"
-                              << std::endl;
-                }
-
-                if (!func.contains("params") || !func["params"].is_array() ||
-                    func["params"].empty()) {
-                    if (useEnglishUI) {
-                        std::cout
-                            << "This function has no parameters, skipping."
-                            << std::endl;
-                    } else {
-                        std::cout << "该函数没有参数，跳过。" << std::endl;
-                    }
-                    continue;
-                }
-
-                const auto& params = func["params"];
-                if (useEnglishUI) {
-                    std::cout << "You need to provide initial values for "
-                              << params.size() << " parameter(s):" << std::endl;
-                } else {
-                    std::cout << "需要为 " << params.size()
-                              << " 个参数提供初始值:" << std::endl;
-                }
-
-                for (size_t i = 0; i < params.size(); ++i) {
-                    const auto& param = params[i];
-                    std::string paramName =
-                        param.value("name", "参数" + std::to_string(i));
-                    std::string paramType = param.value("type", "unknown");
-
-                    bool isStructParam =
-                        structsArray &&
-                        apc_interpreter::parameter_schema::findStructByName(
-                            *structsArray, paramType
-                        ) != nullptr;
-
-                    if (isStructParam) {
-                        std::vector<std::pair<std::string, std::string>> fields;
-                        apc_interpreter::parameter_schema::expandStructFields(
-                            *structsArray, paramType, "", fields
-                        );
-                        if (useEnglishUI) {
-                            std::cout << "\nParam " << (i + 1) << "/"
-                                      << params.size() << ": " << paramName
-                                      << " (struct: " << paramType << ", "
-                                      << fields.size() << " field(s))"
-                                      << std::endl;
-                            std::cout << "Supported input formats:"
-                                      << std::endl;
-                            std::cout
-                                << "  - Integer: 42, -100, 0x1a (hex)"
-                                << std::endl;
-                            std::cout
-                                << "  - Hex bytes: 0x1234abcd" << std::endl;
-                            std::cout
-                                << "  - String: \"hello\" (quoted)"
-                                << std::endl;
-                            std::cout
-                                << "  - Default: (press Enter to use default)"
-                                << std::endl;
-                        } else {
-                            std::cout << "\n参数 " << (i + 1) << "/"
-                                      << params.size() << ": " << paramName
-                                      << " (结构体: " << paramType << ", "
-                                      << fields.size() << " 个字段)"
-                                      << std::endl;
-                            std::cout << "支持的输入格式:" << std::endl;
-                            std::cout << "  - 整数: 42, -100, 0x1a (十六进制)"
-                                      << std::endl;
-                            std::cout << "  - 十六进制字节: 0x1234abcd"
-                                      << std::endl;
-                            std::cout << "  - 字符串: \"hello\" (用引号包围)"
-                                      << std::endl;
-                            std::cout << "  - 默认值: (直接回车使用类型默认值)"
-                                      << std::endl;
-                        }
-
-                        for (size_t fi = 0; fi < fields.size(); ++fi) {
-                            const std::string& fieldPath = fields[fi].first;
-                            const std::string& fieldType = fields[fi].second;
-                            if (useEnglishUI) {
-                                std::cout
-                                    << "\n  Field " << (fi + 1) << "/"
-                                    << fields.size() << ": " << fieldPath
-                                    << " (type: " << fieldType << ")"
-                                    << std::endl;
-                                std::cout << "  Enter value: ";
-                            } else {
-                                std::cout << "\n  字段 " << (fi + 1) << "/"
-                                          << fields.size() << ": "
-                                          << fieldPath << " (类型: " << fieldType
-                                          << ")" << std::endl;
-                                std::cout << "  请输入值: ";
-                            }
-
-                            std::string input;
-                            std::getline(std::cin, input);
-                            input = trimAsciiWhitespace(input);
-                            allParamElements.push_back(
-                                parseOneInput(input, fieldType)
-                            );
-                        }
-                    } else {
-                        if (useEnglishUI) {
-                            std::cout << "\nParam " << (i + 1) << "/"
-                                      << params.size() << ": " << paramName
-                                      << " (type: " << paramType << ")"
-                                      << std::endl;
-                            std::cout << "Supported input formats:"
-                                      << std::endl;
-                            std::cout
-                                << "  - Integer: 42, -100, 0x1a (hex)"
-                                << std::endl;
-                            std::cout
-                                << "  - Hex bytes: 0x1234abcd" << std::endl;
-                            std::cout
-                                << "  - String: \"hello\" (quoted)"
-                                << std::endl;
-                            std::cout
-                                << "  - Default: (press Enter to use default)"
-                                << std::endl;
-                            std::cout << "Enter value: ";
-                        } else {
-                            std::cout << "\n参数 " << (i + 1) << "/"
-                                      << params.size() << ": " << paramName
-                                      << " (类型: " << paramType << ")"
-                                      << std::endl;
-                            std::cout << "支持的输入格式:" << std::endl;
-                            std::cout
-                                << "  - 整数: 42, -100, 0x1a (十六进制)"
-                                << std::endl;
-                            std::cout
-                                << "  - 十六进制字节: 0x1234abcd" << std::endl;
-                            std::cout
-                                << "  - 字符串: \"hello\" (用引号包围)"
-                                << std::endl;
-                            std::cout
-                                << "  - 默认值: (直接回车使用类型默认值)"
-                                << std::endl;
-                            std::cout << "请输入值: ";
-                        }
-
-                        std::string input;
-                        std::getline(std::cin, input);
-                        input = trimAsciiWhitespace(input);
-                        allParamElements.push_back(
-                            parseOneInput(input, paramType)
-                        );
-                    }
-                }
-            }
-
-            if (!allParamElements.empty()) {
-                for (const auto& elem : allParamElements) {
-                    mainStack.push(elem);
-                }
-
-                std::cout << "\n====================================="
-                          << std::endl;
-                if (useEnglishUI) {
-                    std::cout << allParamElements.size()
-                              << " parameter(s) pushed to main stack"
-                              << std::endl;
-                    std::cout << "Will debug the entire bytecode by m_pc order"
-                              << std::endl;
-                } else {
-                    std::cout << "已将 " << allParamElements.size()
-                              << " 个参数压入主栈" << std::endl;
-                    std::cout << "将按 m_pc 顺序调试整个代码文件" << std::endl;
-                }
-                std::cout << "====================================="
-                          << std::endl;
-
-                return true;
-            }
-
-            if (useEnglishUI) {
-                std::cout
-                    << "\nAll public functions have no parameters, skipping "
-                       "parameter input."
-                    << std::endl;
-            } else {
-                std::cout << "\n所有公有函数都没有参数，跳过参数输入。"
-                          << std::endl;
-            }
-            return false;
-        }
-
-        try {
-            selectedIndex = std::stoull(choice);
-            if (selectedIndex < 1 || selectedIndex > functions.size()) {
-                if (useEnglishUI) {
-                    std::cerr << "Error: invalid selection, please enter a "
-                                 "number between 1 and "
-                              << functions.size()
-                              << ", or press Enter to skip" << std::endl;
-                    std::cout
-                        << "Please re-select function to debug (index 1-"
-                        << functions.size() << ", or press Enter): ";
-                } else {
-                    std::cerr << "错误: 无效的选择，请输入 1-" << functions.size()
-                              << " 之间的编号，或直接回车跳过" << std::endl;
-                    std::cout << "请重新选择要调试的函数 (输入编号 1-"
-                              << functions.size() << ", 或直接回车): ";
-                }
-                std::getline(std::cin, choice);
-                choice = trimAsciiWhitespace(choice);
-                continue;
-            }
-            break;
-        } catch (...) {
-            if (useEnglishUI) {
-                std::cerr
-                    << "Error: invalid input, please enter a number or press "
-                       "Enter"
-                    << std::endl;
-                std::cout << "Please re-select function to debug (index 1-"
-                          << functions.size() << ", or press Enter): ";
-            } else {
-                std::cerr << "错误: 无效的输入格式，请输入数字或直接回车"
-                          << std::endl;
-                std::cout << "请重新选择要调试的函数 (输入编号 1-"
-                          << functions.size() << ", 或直接回车): ";
-            }
-            std::getline(std::cin, choice);
-            choice = trimAsciiWhitespace(choice);
-        }
-    }
-
-    const auto& selectedFunc = functions[selectedIndex - 1];
-    std::string funcName = selectedFunc.value("name", "未知函数");
-    std::string funcType = selectedFunc.value("type", "unknown");
-
-    // 记录所选函数的字节码范围, 用于限定 VM 执行区间.
-    if (debugInfo) {
-        auto it = debugInfo->functions.find(funcName);
-        if (it != debugInfo->functions.end()) {
-            const auto& finfo = it->second;
-            if (outSelectedStartPC) {
-                *outSelectedStartPC = finfo.startPC;
-            }
-            if (outSelectedEndPC) {
-                *outSelectedEndPC = finfo.endPC;
-            }
-        }
-    }
-
-    if (!selectedFunc.contains("params") ||
-        !selectedFunc["params"].is_array()) {
-        if (useEnglishUI) {
-            std::cout << "\nFunction " << funcName
-                      << " has no parameters, no initial values needed."
-                      << std::endl;
-        } else {
-            std::cout << "\n函数 " << funcName << " 没有参数，无需输入初始值。"
-                      << std::endl;
-        }
-        return false;
-    }
-
-    const auto& params = selectedFunc["params"];
-    if (params.empty()) {
-        if (useEnglishUI) {
-            std::cout << "\nFunction " << funcName
-                      << " has no parameters, no initial values needed."
-                      << std::endl;
-        } else {
-            std::cout << "\n函数 " << funcName << " 没有参数，无需输入初始值。"
-                      << std::endl;
-        }
-        return false;
-    }
-
-    std::cout << "\n=====================================" << std::endl;
-    if (useEnglishUI) {
-        std::cout << "Debug function: " << funcName << " (" << funcType << ")"
-                  << std::endl;
-        std::cout
-            << "You need to provide initial values for the following params:"
-            << std::endl;
-    } else {
-        std::cout << "调试函数: " << funcName << " (" << funcType << ")"
-                  << std::endl;
-        std::cout << "需要为以下参数提供初始值:" << std::endl;
-    }
-    std::cout << "=====================================" << std::endl;
-
-    std::vector<apc_debug::StackElement> paramElements;
-    for (size_t i = 0; i < params.size(); ++i) {
-        const auto& param = params[i];
-        std::string paramName = param.value("name", "参数" + std::to_string(i));
-        std::string paramType = param.value("type", "unknown");
-
-        bool isStructParam = structsArray &&
-                             apc_interpreter::parameter_schema::findStructByName(
-                                 *structsArray, paramType
-                             ) !=
-                                 nullptr;
-
-        if (isStructParam) {
-            std::vector<std::pair<std::string, std::string>> fields;
-            apc_interpreter::parameter_schema::expandStructFields(
-                *structsArray, paramType, "", fields
-            );
-            if (useEnglishUI) {
-                std::cout << "\nParam " << (i + 1) << "/" << params.size()
-                          << ": " << paramName << " (struct: " << paramType
-                          << ", " << fields.size() << " field(s))" << std::endl;
-                std::cout << "Supported input formats:" << std::endl;
-                std::cout << "  - Integer: 42, -100, 0x1a (hex)" << std::endl;
-                std::cout << "  - Hex bytes: 0x1234abcd" << std::endl;
-                std::cout << "  - String: \"hello\" (quoted)" << std::endl;
-                std::cout
-                    << "  - Default: (press Enter to use default)"
-                    << std::endl;
-            } else {
-                std::cout << "\n参数 " << (i + 1) << "/" << params.size() << ": "
-                          << paramName << " (结构体: " << paramType << ", "
-                          << fields.size() << " 个字段)" << std::endl;
-                std::cout << "支持的输入格式:" << std::endl;
-                std::cout << "  - 整数: 42, -100, 0x1a (十六进制)" << std::endl;
-                std::cout << "  - 十六进制字节: 0x1234abcd" << std::endl;
-                std::cout << "  - 字符串: \"hello\" (用引号包围)" << std::endl;
-                std::cout << "  - 默认值: (直接回车使用类型默认值)" << std::endl;
-            }
-
-            for (size_t fi = 0; fi < fields.size(); ++fi) {
-                const std::string& fieldPath = fields[fi].first;
-                const std::string& fieldType = fields[fi].second;
-                if (useEnglishUI) {
-                    std::cout << "\n  Field " << (fi + 1) << "/"
-                              << fields.size() << ": " << fieldPath
-                              << " (type: " << fieldType << ")" << std::endl;
-                    std::cout << "  Enter value: ";
-                } else {
-                    std::cout << "\n  字段 " << (fi + 1) << "/" << fields.size()
-                              << ": " << fieldPath << " (类型: " << fieldType
-                              << ")" << std::endl;
-                    std::cout << "  请输入值: ";
-                }
-
-                std::string input;
-                std::getline(std::cin, input);
-                input = trimAsciiWhitespace(input);
-                paramElements.push_back(parseOneInput(input, fieldType));
-            }
-        } else {
-            if (useEnglishUI) {
-                std::cout << "\nParam " << (i + 1) << "/" << params.size()
-                          << ": " << paramName << " (type: " << paramType << ")"
-                          << std::endl;
-                std::cout << "Supported input formats:" << std::endl;
-                std::cout << "  - Integer: 42, -100, 0x1a (hex)" << std::endl;
-                std::cout << "  - Hex bytes: 0x1234abcd" << std::endl;
-                std::cout << "  - String: \"hello\" (quoted)" << std::endl;
-                std::cout
-                    << "  - Default: (press Enter to use default)"
-                    << std::endl;
-                std::cout << "Enter value: ";
-            } else {
-                std::cout << "\n参数 " << (i + 1) << "/" << params.size() << ": "
-                          << paramName << " (类型: " << paramType << ")"
-                          << std::endl;
-                std::cout << "支持的输入格式:" << std::endl;
-                std::cout << "  - 整数: 42, -100, 0x1a (十六进制)" << std::endl;
-                std::cout << "  - 十六进制字节: 0x1234abcd" << std::endl;
-                std::cout << "  - 字符串: \"hello\" (用引号包围)" << std::endl;
-                std::cout << "  - 默认值: (直接回车使用类型默认值)" << std::endl;
-                std::cout << "请输入值: ";
-            }
-
-            std::string input;
-            std::getline(std::cin, input);
-            input = trimAsciiWhitespace(input);
-            paramElements.push_back(parseOneInput(input, paramType));
-        }
-    }
-
-    // 第一个参数在栈底; 结构体按字段顺序压栈.
-    for (const auto& elem : paramElements) {
-        mainStack.push(elem);
-    }
-
-    std::cout << "\n=====================================" << std::endl;
-    if (useEnglishUI) {
-        std::cout << paramElements.size()
-                  << " parameter(s) pushed to main stack" << std::endl;
-    } else {
-        std::cout << "已将 " << paramElements.size() << " 个参数压入主栈"
-                  << std::endl;
-    }
-    std::cout << "=====================================" << std::endl;
-
-    return true;
-}
-
-int startDebugger(
-    const std::string& sourceFile,
-    const std::string& sourceCode,
-    bool allowSubscopeAltstack
-)
-{
-    bool useEnglishUI = false;
-    {
-        std::cout << "选择 CLI 语言 / Select CLI language [zh/en] (默认 default: zh): ";
-        std::string langCode;
-        std::getline(std::cin, langCode);
-        langCode = trimAsciiWhitespace(langCode);
-        std::transform(
-            langCode.begin(), langCode.end(), langCode.begin(), ::tolower
-        );
-        if (langCode == "en" || langCode == "english") {
-            useEnglishUI = true;
-        } else if (!langCode.empty() &&
-                   !(langCode == "zh" || langCode == "cn" ||
-                     langCode == "zh-cn" || langCode == "chinese")) {
-            std::cout
-                << "不支持的语言代码 / Unsupported language code, 使用中文 / use zh."
-                << std::endl;
-        }
-    }
-
-    auto compileResult = apc_debug::DebuggerCore::compileSource(
-        sourceFile, sourceCode, allowSubscopeAltstack
-    );
-
-    if (!compileResult.success) {
-        std::cerr << "编译失败: " << compileResult.errorMessage << std::endl;
-        return 1;
-    }
-
-    auto vm = std::make_shared<apc_debug::BVMSimulator>(
-        compileResult.bytecodeInstructions, compileResult.debugInfo
-    );
-    auto bpMgr = std::make_shared<apc_debug::BreakpointManager>(
-        compileResult.debugInfo
-    );
-    vm->setBreakpointManager(bpMgr);
-
-    if (compileResult.debugInfo) {
-        apc_debug::StackState mainStack;
-        apc_debug::StackState altStack;
-        size_t selectedStartPC = 0;
-        size_t selectedEndPC = 0;
-
-        const nlohmann::json* structsPtr = nullptr;
-        if (compileResult.jsonData.contains("structs") &&
-            compileResult.jsonData["structs"].is_array()) {
-            structsPtr = &compileResult.jsonData["structs"];
-        }
-        bool hasParams = promptForFunctionParameters(
-            compileResult.debugInfo,
-            mainStack,
-            structsPtr,
-            &selectedStartPC,
-            &selectedEndPC,
-            useEnglishUI
-        );
-
-        // 选了具体函数就限定执行区间; endPC 缺省或越界都退化到字节码末尾.
-        const size_t bytecodeSize = compileResult.bytecodeInstructions.size();
-        if (selectedEndPC == 0 || selectedEndPC > bytecodeSize) {
-            selectedEndPC = bytecodeSize;
-        }
-        if (selectedStartPC < selectedEndPC) {
-            try {
-                vm->setExecutionRange(selectedStartPC, selectedEndPC);
-            } catch (const std::exception& e) {
-                std::cerr << "警告: 设置单函数调试范围失败: " << e.what()
-                          << "\n将退化为调试整个字节码。" << std::endl;
-            }
-        }
-
-        if (hasParams) {
-            vm->setInitialStacks(mainStack, altStack);
-        }
-    }
-
-    apc_debug::CLIDebugger cli(vm, bpMgr, compileResult.debugInfo);
-    if (useEnglishUI) {
-        cli.setLanguage(apc_debug::CLIDebugger::Language::English);
-    }
-
-    if (!sourceFile.empty() && std::filesystem::exists(sourceFile)) {
-        cli.loadSourceFile(sourceFile);
-    }
-
-    try {
-        cli.run();
-    } catch (const std::exception& e) {
-        std::cerr << "调试器错误: " << e.what() << std::endl;
-        return 1;
-    }
-
-    return 0;
-}
-
 static void printStackValues(
     const std::string& title,
     const std::vector<apc_interpreter::StackValueView>& values
@@ -1583,7 +889,8 @@ int main(int argc, char* argv[])
             return startDebugger(
                 debugFile,
                 sourceCode,
-                args.allowSubscopeAltstack
+                args.allowSubscopeAltstack,
+                false
             );
         };
 #else
@@ -1620,6 +927,22 @@ int main(int argc, char* argv[])
         liveOptions.args = args.runArgs;
         liveOptions.txFile = args.txFile;
         liveOptions.allowSubscopeAltstack = args.allowSubscopeAltstack;
+        liveOptions.customTxLoader =
+            [](apc_debug::BVMSimulator& vm,
+               const std::string& txFile,
+               std::vector<std::string>& warnings,
+               std::string& errorMessage) -> bool {
+            apc_debug::TransactionData txData;
+            apc_interpreter::TransactionDataLoadOptions txOptions;
+            txOptions.chineseMessages = false;
+            if (!apc_interpreter::loadTransactionDataFromFile(
+                    txFile, txData, warnings, errorMessage, txOptions
+                )) {
+                return false;
+            }
+            vm.setTransactionData(txData);
+            return true;
+        };
 
         const int result = apc_debug::runLiveDebugServer(
             std::cin,
@@ -1669,9 +992,9 @@ int main(int argc, char* argv[])
         ErrorManager::getInstance().setColorOutput(false);
         ErrorManager::getInstance().setShowContext(false);
 
-        apc_frontend::FrontendOptions frontendOptions;
+        apc::pipeline::FrontendAstOptions frontendOptions;
         frontendOptions.mergeLibraries = true;
-        auto frontendResult = apc_frontend::compileFrontendToAst(
+        auto frontendResult = apc::pipeline::compileFrontendToAst(
             args.filename, tbc_file, frontendOptions
         );
 
@@ -1808,8 +1131,9 @@ int main(int argc, char* argv[])
         ErrorManager::getInstance().setColorOutput(false);
         ErrorManager::getInstance().setShowContext(false);
 
-        int result =
-            startDebugger(args.filename, tbc_file, args.allowSubscopeAltstack);
+        int result = startDebugger(
+            args.filename, tbc_file, args.allowSubscopeAltstack, false
+        );
         Logger::GetInstance().Shutdown();
         return result;
     }
@@ -1821,15 +1145,26 @@ int main(int argc, char* argv[])
     ErrorManager::getInstance().setShowContext(true);
 
     PassContext pipelineData;
+    apc::pipeline::populateCompilerContext(
+        pipelineData,
+        apc::pipeline::CompilerPipelineOptions{
+            .sourceFile = args.filename,
+            .sourceCode = tbc_file,
+            .allowSubscopeAltstack = args.allowSubscopeAltstack,
+            .fillBytes = false,
+            .enableDebug = args.enableDebug,
+            .writeDebugOutputFile = true,
+            .debugOutputFile = args.debugOutputFile,
+            .diagnostics = nullptr,
+            .config = nullptr,
+        }
+    );
+
+    PassManager pm;
+    apc::pipeline::registerStandardCompilerPasses(pm);
 
     try {
-        apc_compiler::BytecodePipelineOptions pipelineOptions;
-        pipelineOptions.allowSubscopeAltstack = args.allowSubscopeAltstack;
-        pipelineOptions.enableDebug = args.enableDebug;
-        pipelineOptions.debugOutputFile = args.debugOutputFile;
-        pipelineData = apc_compiler::runBytecodePipeline(
-            args.filename, tbc_file, pipelineOptions
-        );
+        pm.run(pipelineData);
     } catch (const std::exception& e) {
         LOG_ERROR(
             "Compilation failed with exception: " + std::string(e.what())

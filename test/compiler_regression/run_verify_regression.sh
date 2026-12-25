@@ -10,7 +10,7 @@ if [[ $# -gt 1 ]]; then
 fi
 
 COMPILER=${1:-${APC_COMPILER:-"$REPO_ROOT/build/bin/utxo_Interpreter"}}
-export APC_STDLIB_PATH=${APC_STDLIB_PATH:-"$REPO_ROOT/stdlib"}
+export APC_STDLIB_PATH=${APC_STDLIB_PATH:-"$REPO_ROOT/../AtomicProofCompiler/stdlib"}
 
 if [[ ! -x "$COMPILER" ]]; then
     echo "Compiler not found or not executable: $COMPILER" >&2

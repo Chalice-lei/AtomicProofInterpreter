@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-#include "../ast/ast.h"
+#include "ast/ast.h"
 #include "../interpreter/ast_interpreter.h"
 
 namespace apc_repl

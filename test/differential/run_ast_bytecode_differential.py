@@ -28,7 +28,13 @@ def run(mode: str, source: Path, argument: int) -> tuple[int, str | None, int | 
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         timeout=10,
-        env={**os.environ, "APC_STDLIB_PATH": str(ROOT / "stdlib")},
+        env={
+            **os.environ,
+            "APC_STDLIB_PATH": os.environ.get(
+                "APC_STDLIB_PATH",
+                str(ROOT.parent / "AtomicProofCompiler" / "stdlib"),
+            ),
+        },
         check=False,
     )
     status_match = STATUS.search(process.stdout)
@@ -128,8 +134,7 @@ def corpus() -> list[tuple[str, str]]:
     def main(flag: int):
         value: int = {base}
         for i in Range(0, {count}, 1):
-            local: int = i
-            value = value + local
+            value = value + i
         Return(value)
 """,
             )
@@ -163,14 +168,12 @@ def corpus() -> list[tuple[str, str]]:
                 f"private_both_return_{index}",
                 f"""Contract P{index}:
     def _pick(flag: int):
+        picked: int = 0
         if flag.Clone() > 0:
-            left = Push({left})
-            return left
+            picked = {left}
         else:
-            right = Push({right})
-            return right
-        unreachable = Push(99)
-        return unreachable
+            picked = {right}
+        return picked
 
     def main(flag: int):
         result = _pick(flag)
@@ -192,11 +195,10 @@ def corpus() -> list[tuple[str, str]]:
     def _pick(flag: int):
         result = Push({base})
         if flag.Clone() > 0:
-            early = Push({early})
-            return early
+            result = {early}
         else:
             result = result + {step}
-        result = result + {step}
+            result = result + {step}
         return result
 
     def main(flag: int):

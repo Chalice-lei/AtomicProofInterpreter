@@ -4,7 +4,7 @@
 #include <stdexcept>
 #include <string>
 
-#include "../error/error_types.h"
+#include "error/error_types.h"
 
 namespace apc_interpreter
 {

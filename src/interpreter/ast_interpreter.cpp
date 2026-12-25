@@ -9,7 +9,7 @@
 #include <sstream>
 #include <utility>
 
-#include "../bytecode/byt_data_types.h"
+#include "bytecode/byt_data_types.h"
 #include "builtin_runtime.h"
 #include "function_selection.h"
 #include "runtime_argument.h"

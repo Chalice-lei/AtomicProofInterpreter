@@ -12,12 +12,12 @@
 
 #include <nlohmann/json.hpp>
 
-#include "../debugger/core/debugger_core.h"
-#include "../debugger/vm/bvm_simulator.h"
-#include "../debugger/vm/stack_argument.h"
-#include "../debugger/vm/stack_state.h"
-#include "../debugger/vm/transaction_data_loader.h"
-#include "../error/error_manager.h"
+#include "debugger/core/debugger_core.h"
+#include "debugger/vm/bvm_simulator.h"
+#include "debugger/vm/stack_argument.h"
+#include "debugger/vm/stack_state.h"
+#include "error/error_manager.h"
+#include "transaction_data_loader.h"
 
 namespace apc_interpreter
 {
@@ -135,12 +135,12 @@ BytecodeRunResult BytecodeRunner::runSource(
     ErrorManager::getInstance().setShowContext(false);
 
     auto compileResult = apc_debug::DebuggerCore::compileSource(
-        sourceFile, sourceCode, options.allowSubscopeAltstack
+        sourceFile, sourceCode, options.allowSubscopeAltstack, false, false
     );
 
     result.compileSuccess = compileResult.success;
     result.hexBytecode = compileResult.hexBytecode;
-    result.bytecodeInstructions = compileResult.bytecodeInstructions;
+    result.bytecodeInstructions = compileResult.bytecodeInstructions.text();
     result.totalInstructions = compileResult.bytecodeInstructions.size();
 
     if (!compileResult.success) {
@@ -286,7 +286,7 @@ BytecodeRunResult BytecodeRunner::runSource(
     if (options.checkSigCallback) {
         vm->setCheckSigCallback(options.checkSigCallback);
     } else if (containsSignatureCheckInstruction(
-                   compileResult.bytecodeInstructions,
+                   compileResult.bytecodeInstructions.text(),
                    result.startPC,
                    result.endPC == 0 ? compileResult.bytecodeInstructions.size()
                                       : result.endPC
@@ -366,7 +366,7 @@ BytecodeRunResult BytecodeRunner::runSource(
     if (!options.txFile.empty()) {
         TransactionData txData;
         std::string txError;
-        if (!apc_debug::loadTransactionDataFromFile(
+        if (!loadTransactionDataFromFile(
                 options.txFile, txData, result.warnings, txError
             )) {
             result.status = "transaction_error";
@@ -408,7 +408,8 @@ BytecodeRunResult BytecodeRunner::runSource(
     result.altStack = snapshotStack(vm->getAltStack());
     result.errorMessage = vm->getLastError();
     if (vm->getState() == VMState::ERROR && selectedNames.size() == 1 &&
-        result.errorMessage.find("Stack underflow") != std::string::npos &&
+        (result.errorMessage.find("Stack underflow") != std::string::npos ||
+         result.errorMessage.find("empty alt stack") != std::string::npos) &&
         !selectedDebugFunctions.empty() &&
         selectedDebugFunctions.front()->startPC != 0) {
         result.status = "phase_state_required";

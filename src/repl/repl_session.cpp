@@ -7,9 +7,9 @@
 #include <sstream>
 #include <utility>
 
-#include "../compiler/frontend_pipeline.h"
-#include "../error/error_manager.h"
-#include "../util/string_utils.h"
+#include "error/error_manager.h"
+#include "pass/compiler_pipeline.h"
+#include "util/string_utils.h"
 
 namespace apc_repl
 {
@@ -19,7 +19,7 @@ namespace
 constexpr const char* kSessionContractName = "ReplSession";
 constexpr const char* kCellFunctionName = "__repl_cell__";
 
-using apc::util::trim;
+using apc::strings::trim;
 
 bool startsWithKeyword(const std::string& text, const std::string& keyword)
 {
@@ -286,10 +286,10 @@ std::shared_ptr<ContractNode> ReplSession::parseWrappedSource(
     ErrorManager::getInstance().setShowContext(false);
     ErrorManager::getInstance().setSourceContent(filename, wrappedSource);
 
-    apc_frontend::FrontendOptions options;
+    apc::pipeline::FrontendAstOptions options;
     options.mergeLibraries = true;
     auto frontendResult =
-        apc_frontend::compileFrontendToAst(filename, wrappedSource, options);
+        apc::pipeline::compileFrontendToAst(filename, wrappedSource, options);
 
     if (!frontendResult.success || !frontendResult.ast) {
         result.errorMessage = frontendResult.errorMessage.empty()

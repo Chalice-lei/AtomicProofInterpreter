@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-#include "../ast/ast.h"
+#include "ast/ast.h"
 #include "../crypto/hash_utils.h"
 #include "ast_interpreter.h"
 #include "runtime_value.h"

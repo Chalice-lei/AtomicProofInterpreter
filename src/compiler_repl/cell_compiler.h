@@ -5,7 +5,7 @@
 #include <string>
 
 #include "repl_session.h"
-#include "../compiler/compiler_driver.h"
+#include "compiler_driver.h"
 
 namespace apc::repl
 {

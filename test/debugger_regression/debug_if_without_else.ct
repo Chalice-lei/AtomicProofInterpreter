@@ -1,0 +1,5 @@
+Contract DebugIfWithoutElse:
+    def main(flag: int):
+        if flag == 1:
+            Verify(1)
+        Return(1)

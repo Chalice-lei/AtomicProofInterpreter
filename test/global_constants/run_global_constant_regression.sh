@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/../.." && pwd)
 INTERPRETER=${1:-"$REPO_ROOT/build/bin/utxo_Interpreter"}
-export APC_STDLIB_PATH=${APC_STDLIB_PATH:-"$REPO_ROOT/stdlib"}
+export APC_STDLIB_PATH=${APC_STDLIB_PATH:-"$REPO_ROOT/../AtomicProofCompiler/stdlib"}
 
 if [[ ! -x "$INTERPRETER" ]]; then
     echo "Interpreter not found or not executable: $INTERPRETER" >&2

@@ -7,7 +7,7 @@
 
 #include <nlohmann/json.hpp>
 
-#include "../util/type_utils.h"
+#include "util/type_name_parser.h"
 
 namespace apc_interpreter::parameter_schema
 {
@@ -21,7 +21,7 @@ inline void parseArrayType(
     outBaseType = typeName;
     outSize = 0;
 
-    if (auto arrayType = apc::util::parseFixedArrayType(typeName)) {
+    if (auto arrayType = apc::type_name::parseFixedArrayType(typeName)) {
         outBaseType = arrayType->elementType;
         outSize = arrayType->size;
     }

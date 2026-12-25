@@ -1,9 +1,0 @@
-Contract PrivateAltStructArrayDynamicIndex:
-    Struct Pair:
-        left: number
-        right: number
-    def _stash(values: Pair[2], index: number):
-        SetAlt(values[index])
-    def main(values: Pair[2], index: number):
-        _stash(values, index)
-        Return(1)

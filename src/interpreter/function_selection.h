@@ -9,10 +9,10 @@
 
 #include <nlohmann/json.hpp>
 
-#include "../ast/ast.h"
+#include "ast/ast.h"
 
 #ifdef ENABLE_DEBUGGER
-#include "../debugger/info/debug_info.h"
+#include "debugger/info/debug_info.h"
 #endif
 
 namespace apc_interpreter::function_selection

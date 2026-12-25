@@ -1,3 +1,0 @@
-Contract LowercaseExpressionReturn:
-    def main(value: number):
-        return value + 1

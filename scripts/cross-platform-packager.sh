@@ -361,6 +361,8 @@ package_single_platform() {
     local pkg_dir="$temp_dir/$package_name"
     mkdir -p "$pkg_dir"
 
+    local stdlib_src="${APC_STDLIB_PATH:-$PROJECT_ROOT/../AtomicProofCompiler/stdlib}"
+
     # 按平台决定布局:
     #   Linux  : bin/exe + share/apc/stdlib/  (命中 exeDir/../share/apc/stdlib)
     #   Windows: 扁平 (exe + DLLs + stdlib/)  (命中 exeDir/stdlib, DLL 与 exe 同目录)
@@ -368,19 +370,19 @@ package_single_platform() {
         windows*|*windows*)
             cp "$executable" "$pkg_dir/"
             copy_windows_dependencies "$pkg_dir" "$platform"
-            if [[ -d "$PROJECT_ROOT/stdlib" ]]; then
-                cp -r "$PROJECT_ROOT/stdlib" "$pkg_dir/stdlib"
+            if [[ -d "$stdlib_src" ]]; then
+                cp -r "$stdlib_src" "$pkg_dir/stdlib"
             else
-                log_warning "stdlib 目录不存在: $PROJECT_ROOT/stdlib"
+                log_warning "stdlib 目录不存在: $stdlib_src"
             fi
             ;;
         *)
             mkdir -p "$pkg_dir/bin" "$pkg_dir/share/apc"
             cp "$executable" "$pkg_dir/bin/"
-            if [[ -d "$PROJECT_ROOT/stdlib" ]]; then
-                cp -r "$PROJECT_ROOT/stdlib" "$pkg_dir/share/apc/stdlib"
+            if [[ -d "$stdlib_src" ]]; then
+                cp -r "$stdlib_src" "$pkg_dir/share/apc/stdlib"
             else
-                log_warning "stdlib 目录不存在: $PROJECT_ROOT/stdlib"
+                log_warning "stdlib 目录不存在: $stdlib_src"
             fi
             ;;
     esac
@@ -644,20 +646,22 @@ package_multi_platform() {
                 local platform_dir="$pkg_dir/$platform"
                 mkdir -p "$platform_dir"
 
+                local stdlib_src="${APC_STDLIB_PATH:-$PROJECT_ROOT/../AtomicProofCompiler/stdlib}"
+
                 # 按平台决定布局, 与单平台打包保持一致
                 case "$platform" in
                     windows*|*windows*)
                         cp "$executable" "$platform_dir/"
                         copy_windows_dependencies "$platform_dir" "$platform"
-                        if [[ -d "$PROJECT_ROOT/stdlib" ]]; then
-                            cp -r "$PROJECT_ROOT/stdlib" "$platform_dir/stdlib"
+                        if [[ -d "$stdlib_src" ]]; then
+                            cp -r "$stdlib_src" "$platform_dir/stdlib"
                         fi
                         ;;
                     *)
                         mkdir -p "$platform_dir/bin" "$platform_dir/share/apc"
                         cp "$executable" "$platform_dir/bin/"
-                        if [[ -d "$PROJECT_ROOT/stdlib" ]]; then
-                            cp -r "$PROJECT_ROOT/stdlib" "$platform_dir/share/apc/stdlib"
+                        if [[ -d "$stdlib_src" ]]; then
+                            cp -r "$stdlib_src" "$platform_dir/share/apc/stdlib"
                         fi
                         ;;
                 esac

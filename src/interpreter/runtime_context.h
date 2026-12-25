@@ -6,7 +6,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "../ast/ast.h"
+#include "ast/ast.h"
 #include "environment.h"
 #include "runtime_value.h"
 
