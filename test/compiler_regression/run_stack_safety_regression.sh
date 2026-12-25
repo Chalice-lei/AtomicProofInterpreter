@@ -104,7 +104,7 @@ fi
 
 # 真实双阶段合约同时覆盖：跨 public 函数中继、循环内分支 alt 顺序，
 # 以及 Return 后 immutable suffix 的保留。
-cp "$REPO_ROOT/test/contract_file/price_oracle.ct" "$TMP_DIR/"
+cp "$SCRIPT_DIR/price_oracle.ct" "$TMP_DIR/"
 (
     cd "$TMP_DIR"
     "$COMPILER" --asa compile price_oracle.ct \

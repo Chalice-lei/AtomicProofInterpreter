@@ -1,0 +1,8 @@
+{
+  "paths": {
+    "stdlib": "./stdlib"
+  },
+  "output": {
+    "bytecode_format": "legacy_v1"
+  }
+}

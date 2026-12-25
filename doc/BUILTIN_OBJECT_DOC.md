@@ -1,43 +1,59 @@
 # 内置对象文档
 
-本文档基于详细介绍了系统定义的内置对象，包括Self对象和BVM对象。文档涵盖对象的名称、作用、属性、方法及使用示例，旨在为开发人员提供清晰、准确的函数使用指南。
+`self` 提供合约成员占位符，`BVM` 提供执行时的交易数据。合约源码中使用小写的 `self` 和大写的 `BVM`。
 
-## 1. Self 对象
-- **对象名（Object Name）**：Self
-- **描述（Short Description）**：表示“自身”概念的内置对象，用于处理与当前上下文相关的成员访问。
-- **使用示例（Example）**：
-    ```python
-    # 使用Self对象访问合约成员变量
-    Contract P2PKH:
-        def verify(signature: hex, pubKey: hex):
-            pubKey_copy = pubKey.Clone()
-            pubKeyHash = Hash160(pubKey_copy)
-            EqualVerify(pubKeyHash, self.pubKeyHash)
-            result = CheckSig(signature, pubKey)
-    ```
+## 1. self 对象
+
+`self.pubKey` 表示部署时绑定的公钥。出现在 `OP_RETURN` 之前的占位符需要固定字节长度。下面的构造函数用 `hex33` 声明 33 字节的公钥，编译结果中的占位符为 `<self.pubKey33>`。
+
+```python
+Contract TrustedKey:
+    def __init__(key: hex33):
+        self.pubKey = key
+
+    def main(signature: hex):
+        Return(CheckSig(signature, self.pubKey))
+```
+
+`CheckSig` 依次接收签名和公钥。若合约只保存公钥哈希，解锁方还需提供公钥，参见[标准 P2PKH 库](../stdlib/std/p2pkh.ct)的三参数调用。
+
+将示例保存为 `TrustedKey.ct` 后，可在 AST 模式下用 `--self` 提供成员值，使用 `--bvm` 指定[模拟验签结果](BUILTIN_FUNCTION_DOC.md)。下列命令只测试合约逻辑。
+
+```bash
+./build/bin/utxo_Interpreter ast TrustedKey.ct main 0x1122 \
+  --self pubKey=0x03000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f \
+  --bvm checkSigResult=true
+```
 
 ## 2. BVM 对象
-- **对象名（Object Name）**：BVM（Bytecode Virtual Machine，字节码虚拟机）
-- **描述（Short Description）**：表示字节码虚拟机的内置对象，提供虚拟机元数据（如版本、输入输出计数）的访问能力。
-- **预定义成员映射表**：
-    | 成员名 | 对应数值 | 用途 |
-    |--------|----------|------------|
-    | "version" | 1 | 虚拟机版本号 |
-    | "locktime" | 2 | 锁定时间 |
-    | "inputCount" | 3 | 输入数据数量 |
-    | "outputCount" | 4 | 输出数据数量 |
-    | "inputsHash" | 5 | 输入数据的哈希值 |
-    | "unlockingInput" | 6 | 解锁输入数据 |
-    | "outputsHash" | 7 | 输出数据的哈希值 |
-- **使用示例（Example）**：
-    ```python
-    # 处理交易数据并验证
-    tx_data = Cat(pretx.VLIO, tx_data)  # 拼接交易数据
-    txid = Hash256(tx_data)  # 计算交易ID
 
-    # 访问BVM对象的元数据
-    meta_data = BVM.unlockingInput  # 获取解锁输入元数据
-    {meta_data_txid, meta_data_remain} = Split(meta_data, 32)  # 从元数据中提取交易ID
+编译器将下列成员访问转换为选择值和 `OP_PUSH_META`。表中列出常规交易数据布局。直接注入的字节串可以有不同长度。
 
-    EqualVerify(txid, meta_data_txid)  # 验证交易ID一致性
-    ```
+| 成员名 | 选择值 | 内容 |
+|---|---:|---|
+| `BVM.version` | 1 | 交易版本，4 字节小端 |
+| `BVM.locktime` | 2 | 锁定时间，4 字节小端 |
+| `BVM.inputCount` | 3 | 输入数量，4 字节小端 |
+| `BVM.outputCount` | 4 | 输出数量，4 字节小端 |
+| `BVM.inputsHash` | 5 | 输入摘要，32 字节 |
+| `BVM.unlockingInput` | 6 | 当前输入引用的前序交易 ID（32 字节）、输出索引（4 字节）和当前输入的序列号（4 字节） |
+| `BVM.outputsHash` | 7 | 输出摘要，32 字节 |
+
+使用 `ast` 时，可通过 `--bvm 字段名=值` 或 `--txfile` 提供数据。访问缺失字段会报错。`run` 通过 `--txfile` 载入上下文，交互式调试器使用 `settxfile` 和 `showtx`。未提供交易数据时，字节码模拟器使用默认值，版本、输入数量和输出数量均为 1，锁定时间为 0，后三项为对应长度的全零字节串。
+
+下面从当前输入中取出前 32 字节，与参数逐字节比较。
+
+```python
+Contract ParentInput:
+    def main(expectedTxid: hex32):
+        txid = BVM.unlockingInput.Slice(0, 32)
+        Return(Equal(txid, expectedTxid))
+```
+
+将示例保存为 `ParentInput.ct`，在仓库根目录用[示例交易上下文](../test/interpreter/bytecode_unlocking_input_context.json)执行。把命令中的 `run` 改成 `ast` 可在 AST 模式下核对结果，两种模式均返回真。
+
+```bash
+./build/bin/utxo_Interpreter run ParentInput.ct main \
+  0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f \
+  --txfile test/interpreter/bytecode_unlocking_input_context.json
+```

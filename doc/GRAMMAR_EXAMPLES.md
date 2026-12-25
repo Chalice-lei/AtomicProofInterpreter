@@ -1,6 +1,8 @@
 # 语法示例文档
 
-本文档提供了严格基于语法规范的代码示例，展示如何正确使用该语言编写业务代码。
+以下示例演示 `.ct` 语法、栈值的所有权和库调用。将每个完整合约单独保存为一个 `.ct` 文件，用 `./build/bin/utxo_Interpreter compile 文件名.ct` 编译。第 3 节还演示如何对照字节码和 AST 的执行结果。AST 解释器支持的语法和内置函数是编译器的子集，参见[语法规范](GRAMMAR_SPECIFICATION.md)和[内置函数说明](BUILTIN_FUNCTION_DOC.md)。
+
+示例只演示所列检查，完整业务还需约束交易输入、输出及状态变化。
 
 ## 1. 基础合约示例
 
@@ -16,48 +18,41 @@ Contract IdentityContract:
     def __init__(admin_key: hex):
         self.admin = admin_key
 
-    def verify_user(user: UserInfo, signature: string) -> bool:
-        result: bool = CheckSig(signature, user.pubkey)
-        return result
+    def verify_user(user: UserInfo, signature: hex) -> bool:
+        key = user.pubkey
+        EqualVerify(key.Clone(), self.admin)
+        Delete(user.name)
+        Delete(user.age)
+        ok = CheckSig(signature, key)
+        return ok
 ```
 
-**说明：**
+**说明**
+
 - 定义了结构体 `UserInfo` 包含用户基本信息
 - 构造函数初始化管理员公钥
-- 验证函数接收用户信息和签名，返回验证结果
+- 先比较管理员公钥，再按 `CheckSig(签名, 公钥)` 的顺序验签
 
-### 1.2 数字资产转账合约
+本例逐个处理了 `user` 的字段。当前预分析器在只使用结构体字段时仍可能对整个参数报告 `Variable 'user' declared but not used`，编译仍会生成 JSON。
+
+### 1.2 转账前的所有者和金额检查
 ```python
 Contract TransferContract:
 
     def __init__(owner_pubkey: hex):
         self.owner = owner_pubkey
 
-    def transfer(from_key: hex, to_key: hex, amount: int, signature: string) -> bool:
-        from_key_clone: hex = from_key.Clone()
-        signature_clone: string = signature.Clone()
-        
-        # self.owner 是合约成员变量，可以多次使用无需 Clone
-        is_owner: bool = (from_key_clone == self.owner)
-        is_valid_sig: bool = CheckSig(signature_clone, from_key)
-        is_positive_amount: bool = (amount > 0)
-        
-        if is_owner:
-            if is_valid_sig:
-                if is_positive_amount:
-                    return true
-                else:
-                    return false
-            else:
-                return false
-        else:
-            return false
+    def transfer(from_key: hex, amount: int, signature: hex) -> bool:
+        EqualVerify(from_key.Clone(), self.owner)
+        Verify(amount > 0)
+        ok = CheckSig(signature, from_key)
+        return ok
 ```
 
-**说明：**
-- 转账合约验证所有者身份
-- 使用 `Clone()` 避免变量被消耗，确保可以多次使用
-- 演示了所有权系统中的正确变量使用方式
+**说明**
+
+- 先检查公钥和正数金额，再验证签名。此处省略了收款人和输出金额的绑定
+- `EqualVerify` 使用公钥副本，原公钥留给 `CheckSig`
 
 ## 2. 结构体和字段访问示例
 
@@ -68,42 +63,26 @@ Contract UserManagement:
     Struct Address:
         street: string
         city: string
-        zipcode: string
 
     Struct User:
-        name: string
         age: int
         address: Address
         balance: int
 
-    def __init__(admin_name: string):
-        self.admin_name = admin_name
-
-    def process_user(user: User) -> bool:
-        user_clone: User = user.Clone()
-        
-        user_name: string = user.name
-        user_city: string = user_clone.address.city
-        
-        # 需要再次克隆来访问balance字段
-        user_clone2: User = user_clone.Clone()
-        current_balance: int = user_clone2.balance
-        user_clone.balance = current_balance + 100
-        
-        if user_clone.age >= 18:
-            return true
-        else:
-            return false
-
-    def update_user_address(user: User, new_street: string):
-        user.address.street = new_street
+    def process_user(user: User, city: string) -> bool:
+        EqualVerify(user.address.city, city)
+        Delete(user.address.street)
+        Verify(user.age >= 18)
+        positive = user.balance > 0
+        return positive
 ```
 
-**说明：**
+**说明**
+
 - 嵌套结构体定义（Address 嵌套在 User 中）
 - 多层字段访问（`user.address.city`）
-- 字段赋值操作
-- 条件判断和返回值
+- 同一结构体中不同的字段可以各自消费一次
+- `Delete` 显式清理未使用的字段
 
 ## 3. 表达式和运算示例
 
@@ -112,37 +91,25 @@ Contract UserManagement:
 Contract MathOperations:
 
     def calculate(a: int, b: int, c: int) -> int:
-        sum_result: int = a + b + c
-        product: int = a * b
-        difference: int = a - b
-        quotient: int = a / b
-        
-        is_greater: bool = (a > b)
-        is_equal: bool = (a == b)
-        is_not_equal: bool = (a != c)
-        
-        complex_result: int = (a + b) * c - (a / b)
-        
-        return complex_result
-
-    def validate_Range(value: int, min_val: int, max_val: int) -> bool:
-        min_check: bool = (value >= min_val)
-        max_check: bool = (value <= max_val)
-        
-        if min_check:
-            if max_check:
-                return true
-            else:
-                return false
-        else:
-            return false
+        Verify(b.Clone() != 0)
+        sum_result = a.Clone() + b.Clone()
+        quotient = a / b.Clone()
+        remainder = Mod(c.Clone(), b)
+        result = sum_result * c - quotient + remainder
+        return result
 ```
 
-**说明：**
-- 各种算术运算符（+, -, *, /）
-- 比较运算符（>, ==, !=, >=, <=）
-- 复合表达式和括号使用
-- 由于语法规范中没有逻辑运算符（and, or），使用嵌套if实现逻辑判断
+**说明**
+
+- `Verify(b.Clone() != 0)` 检查除数，原值还要供加法、除法和取模使用。取余用 `Mod(c.Clone(), b)`。
+- 计算 `result` 时先做乘法，再按从左到右的顺序执行减法和加法。
+
+将合约保存为 `math.ct`，从仓库根目录运行。两个入口都应得到 `35`。将第二个参数改成 `0` 可验证除数检查失败的情况。
+
+```bash
+./build/bin/utxo_Interpreter run math.ct calculate 6 3 4
+./build/bin/utxo_Interpreter ast math.ct calculate 6 3 4
+```
 
 ## 4. 函数调用和方法调用示例
 
@@ -162,107 +129,50 @@ Contract ChainedAccess:
         self.default_value = initial_value
 
     def process_system(sys: System) -> int:
-        sys_clone: System = sys.Clone()
-        
-        config_value: int = sys.config.value
-        config_name: string = sys_clone.config.name
-        
-        if sys_clone.active:
-            # self.default_value 是合约成员变量，可以多次使用无需 Clone
-            result: int = config_value + self.default_value
-            return result
+        result: int
+        Delete(sys.config.name)
+        if sys.active:
+            result = sys.config.value + self.default_value
         else:
-            return 0
-
-    def update_system_config(sys: System, new_value: int, new_name: string):
-        sys_clone: System = sys.Clone()
-        
-        sys.config.value = new_value
-        sys_clone.config.name = new_name
-        sys_clone.active = true
+            Delete(sys.config.value)
+            result = Push(0)
+        return result
 ```
 
-**说明：**
+**说明**
+
 - 链式字段访问（`sys.config.value`）
 - 结构体作为参数传递
-- 字段赋值和读取
+- 分支共用的局部变量 `result` 在 `if` 之前声明，两个分支都为它赋值
 - 条件判断中的字段访问
 
-## 5. 完整的实际应用示例
+## 5. 组合检查示例
 
-### 5.1 简单的投票合约
+### 5.1 验证投票参数和签名
 ```python
 Contract VotingContract:
 
     Struct Voter:
         pubkey: hex
         has_voted: bool
-        vote_choice: int
 
     Struct Proposal:
         id: int
-        title: string
-        yes_votes: int
-        no_votes: int
+        open: bool
 
-    def __init__(admin_key: hex):
-        self.admin = admin_key
-        self.total_voters = 0
-
-    def register_voter(voter_key: hex) -> bool:
-        # self.total_voters 是合约成员变量，可以多次使用无需 Clone
-        self.total_voters = self.total_voters + 1
-        return true
-
-    def cast_vote(voter: Voter, proposal: Proposal, choice: int, signature: string) -> bool:
-        voter_clone: Voter = voter.Clone()
-        proposal_clone: Proposal = proposal.Clone()
-        
-        is_valid_sig: bool = CheckSig(signature, voter.pubkey)
-        has_not_voted: bool = (voter_clone.has_voted == false)
-        valid_choice: bool = (choice == 0)
-        
-        if is_valid_sig:
-            if has_not_voted:
-                if valid_choice:
-                    proposal_clone2: Proposal = proposal_clone.Clone()
-                    current_no_votes: int = proposal_clone2.no_votes
-                    proposal_clone.no_votes = current_no_votes + 1
-                    voter_clone.has_voted = true
-                    return true
-                else:
-                    choice_is_one: bool = (choice == 1)
-                    if choice_is_one:
-                        proposal_clone3: Proposal = proposal_clone.Clone()
-                        current_yes_votes: int = proposal_clone3.yes_votes
-                        proposal_clone.yes_votes = current_yes_votes + 1
-                        voter_clone.has_voted = true
-                        return true
-                    else:
-                        return false
-            else:
-                return false
-        else:
-            return false
-
-    def get_result(proposal: Proposal) -> int:
-        proposal_clone: Proposal = proposal.Clone()
-        yes_votes: int = proposal.yes_votes
-        no_votes: int = proposal_clone.no_votes
-        
-        yes_wins: bool = (yes_votes > no_votes)
-        if yes_wins:
-            return 1
-        else:
-            return 0
+    def cast_vote(voter: Voter, proposal: Proposal, choice: int, signature: hex) -> bool:
+        Verify(proposal.open)
+        Verify(proposal.id > 0)
+        EqualVerify(voter.has_voted, 0)
+        Verify(Or(choice.Clone() == 0, choice == 1))
+        ok = CheckSig(signature, voter.pubkey)
+        return ok
 ```
 
-**说明：**
-- 实际的投票业务逻辑
-- 多个结构体的使用
-- 复杂的条件判断逻辑
-- 字段的读取和修改
-- 函数调用和返回值
+**说明**
+
+- `Verify` 逐项检查提案状态和编号，`Or` 组合两个选项条件。
+- 此例假设投票人和提案已由上游逻辑认证。单独使用这些解锁参数无法证明投票权或防止重复投票。
 
 ## 6. 所有权系统和特殊内置函数示例
 
@@ -274,33 +184,26 @@ Contract OwnershipExample:
         name: string
         age: int
 
-    def demonstrate_ownership(value1: int, value2: int) -> int:
-        cloned_value1: int = value1.Clone()
-        
-        result1: int = value1 + value2
-        result2: int = cloned_value1 * 2
-        
-        return result1 + result2
+    def _calculate(value1: int, value2: int) -> int:
+        cloned_value1 = value1.Clone()
+        result1 = value1 + value2
+        result2 = cloned_value1 * 2
+        total = result1 + result2
+        return total
 
-    def demonstrate_field_access(user: UserInfo) -> string:
-        user_clone: UserInfo = user.Clone()
-        
-        name1: string = user.name
-        name2: string = user_clone.name
-        
-        return name1
-
-    def incorrect_field_access(user: UserInfo) -> string:
-        name1: string = user.name
-        # name2: string = user.name  # 错误！user.name 已被消耗
-        
-        return name1
+    def main(user: UserInfo, expected: string, offset: int) -> int:
+        EqualVerify(user.name.Clone(), expected)
+        Verify(Size(user.name) > 0)
+        Delete(user.name)
+        total = _calculate(user.age, offset)
+        return total
 ```
 
-**说明：**
+**说明**
+
 - 使用 `Clone()` 创建变量副本，避免所有权转移
-- **字段访问会消耗该字段的所有权**，需要克隆结构体才能多次访问同一字段
-- 演示了正确和错误的字段访问方式
+- `user.name.Clone()` 用于比较，随后 `Size(user.name)` 只读取长度，原值仍可交给 `Delete`。
+- 若直接用 `EqualVerify(user.name, expected)` 消费原值，下一行就无法再读取它。
 
 ### 6.2 特殊内置函数示例
 ```python
@@ -309,61 +212,58 @@ Contract StackOperations:
     def stack_management(data1: hex, data2: hex, data3: hex):
         SetAlt(data1)
         SetAlt(data2)
-
-        SetMain(data1)
         SetMain(data2)
-        
-        result: hex = data1 + data2 + data3
-
-    def complex_stack_operations(value: int) -> int:
-        cloned_value: int = value.Clone()
-
-        SetAlt(value)
-        SetMain(cloned_value)
-
-        final_result: int = value + cloned_value
-        return final_result
+        SetMain(data1)
+        joined = Cat(Cat(data1, data2), data3)
+        return joined
 ```
 
-**说明：**
+**说明**
+
 - `SetAlt()` 和 `SetMain()` 不会消耗变量的所有权
-- 可以多次调用这些函数而不影响变量的可用性
-- 演示了栈操作的正确使用方式
+- `SetMain` 的参数必须在副栈上。这里按移入的逆序恢复，再用 `Cat` 拼接字节串。
 
 ## 7. 语法特性总结
 
-通过以上示例展示了语言的核心特性：
-
 ### 7.1 支持的语法特性
-1. **强类型系统**: 所有变量、参数、返回值都必须声明类型
-2. **结构体定义**: 支持自定义数据结构和嵌套结构体
-3. **字段访问**: 支持多层字段访问（`obj.field1.field2`），但会消耗字段所有权
-4. **函数定义**: 支持带参数和返回值的函数
-5. **构造函数**: 使用 `__init__` 定义构造函数
-6. **条件控制**: if-else 分支控制
-7. **表达式运算**: 算术运算、比较运算
-8. **变量声明**: 支持类型注解的变量声明
-9. **赋值操作**: 支持变量和字段的赋值
-10. **所有权系统**: 变量具有消耗性，支持克隆操作和特殊内置函数
+1. 函数参数需要类型，局部变量可由赋值推断类型。函数可省略返回类型标注。
+2. `Struct` 支持嵌套字段和定长数组。使用 `#` 写注释。
+3. `if` / `else` 用于分支，`for i in Range(...)` 用于编译时展开的循环。
+4. 所有库函数以及合约中以 `_` 开头的普通函数都按私有函数处理。数组参数可用数字字面量指定长度。
+
+```python
+Contract ArraySum:
+
+    def _sum(values: int[3]):
+        acc: int = 0
+        for i in Range(3):
+            acc = acc + values[i]
+        return acc
+
+    def main(values: int[3]):
+        Return _sum(values)
+```
+
+将上例保存为 `sum.ct`。可以用 `ast` 的 `--param` 逐项传入数组元素，下列命令返回 `6`。
+
+```bash
+./build/bin/utxo_Interpreter ast sum.ct main \
+  --param 'values[0]=1' --param 'values[1]=2' --param 'values[2]=3'
+```
 
 ### 7.2 语法限制
-1. **无逻辑运算符**: 没有 `and`, `or`, `not` 操作符，需要用嵌套if实现
-2. **无循环结构**: 没有 `for`, `while` 循环
-3. **无数组/列表**: 没有数组或列表数据结构
-4. **无注释语法**: 语法规范中未定义注释
-5. **无异常处理**: 没有 try-catch 异常处理机制
-6. **单合约系统**: 每个文件只能包含一个合约
-7. **字段访问消耗性**: 访问结构体字段会消耗该字段的所有权，需要谨慎使用克隆操作
+
+- 数组下标、数组尺寸和循环次数必须在编译时确定。没有 `while` 循环。
+- 编译字节码时可用 `And`、`Or`、`Not` 等内置函数。需要按条件决定是否计算某个表达式时使用 `if`。
+- 展开导入后，每个编译单元只能有一个 `Contract`。库块要排在它之前。
 
 ### 7.3 所有权系统重要提醒
-- **合约成员变量例外**: 合约成员变量（如 `self.field`）不受所有权约束，可以多次使用无需 Clone
-- **局部变量和参数**: 局部变量和函数参数遵循所有权规则，使用后会被消耗
-- **结构体字段访问**: 访问结构体实例的字段会消耗该字段的所有权，无法再次访问
-- **需要克隆来多次访问**: 如果需要多次访问同一个局部变量或结构体字段，必须先克隆
-- **特殊函数不消耗**: 只有 `SetAlt()` 和 `SetMain()` 不会消耗变量所有权
-- **克隆是深拷贝**: `Clone()` 会创建完整的副本，包括嵌套结构体
 
-### 7.4 合约成员变量 vs 局部变量示例
+- 对运行时变量、结构体字段或数组元素执行消耗操作前，若还需原值，请先对它调用 `.Clone()`。
+- `Size` 保留输入。移动栈位置的 `SetAlt`、`SetMain` 也保留变量的所有权。
+- `self.field` 表示部署时绑定的占位符，允许多次引用。
+
+### 7.4 合约成员变量与局部变量
 ```python
 Contract OwnershipComparison:
 
@@ -371,43 +271,39 @@ Contract OwnershipComparison:
         self.member_value = initial_value
 
     def demonstrate_difference(local_value: int) -> int:
-        # 合约成员变量可以多次使用
-        result1: int = self.member_value + 10
-        result2: int = self.member_value * 2
-        result3: int = self.member_value - 5
-        
-        # 局部变量需要克隆才能多次使用
-        local_clone1: int = local_value.Clone()
-        local_clone2: int = local_value.Clone()
-        
-        local_result1: int = local_value + 10
-        local_result2: int = local_clone1 * 2
-        local_result3: int = local_clone2 - 5
-        
-        return result1 + result2 + result3 + local_result1 + local_result2 + local_result3
+        result1 = self.member_value + 10
+        result2 = self.member_value * 2
+        result3 = self.member_value - 5
+
+        local_result1 = local_value.Clone() + 10
+        local_result2 = local_value.Clone() * 2
+        local_result3 = local_value - 5
+
+        total = result1 + result2 + result3 + local_result1 + local_result2 + local_result3
+        return total
 ```
 
 ## 8. 库 (Library) 与模板复用
 
 ### 8.1 定义一个库模板
 
-库文件包含可被任意用户合约 import 复用的函数和结构体，不含 `main` 或构造函数。库函数允许引用 `self.<field>`——它会被解析为导入该库的合约的同名成员变量，作为一种"约定式契约"使用。
+库文件包含函数和结构体，不能定义 `main` 或构造函数。[标准 P2PKH 库](../stdlib/std/p2pkh.ct) 由调用方传入期望的公钥哈希。
 
 ```python
 # stdlib/std/p2pkh.ct — P2PKH 标准验证库
 Library std.p2pkh:
 
-    def verifyP2PKH(signature: hex, pubKey: hex):
-        EqualVerify(Hash160(pubKey.Clone()), self.pubKeyHash)
+    def verifyP2PKH(signature: hex, pubKey: hex, pubKeyHash: hex):
+        EqualVerify(Hash160(pubKey.Clone()), pubKeyHash)
         result = CheckSig(signature, pubKey)
         return result
 ```
 
-**说明：**
-- 库名 `std.p2pkh` 为 dotted path，与 `import` 解析路径一致
-- `verifyP2PKH` 接收两个参数：签名、公钥；内部直接引用 `self.pubKeyHash`
-- 返回 `CheckSig` 的布尔结果，供调用方进一步处理
-- 约定：使用本模板的合约必须声明 `self.pubKeyHash` 成员变量，否则编译期符号解析会失败
+**说明**
+
+- 库名 `std.p2pkh` 对应标准库目录下的 `std/p2pkh.ct`
+- `verifyP2PKH` 接收签名、公钥和期望的 20 字节公钥哈希。
+- `Hash160` 使用公钥副本，原公钥留给 `CheckSig`。
 
 ### 8.2 在用户合约中使用库
 
@@ -415,62 +311,52 @@ Library std.p2pkh:
 import std.p2pkh
 
 Contract MyWallet:
-
     def main(signature: hex, pubKey: hex):
-        ok = verifyP2PKH(signature, pubKey)
+        ok = verifyP2PKH(signature, pubKey, self.pubKeyHash)
+        return ok
 ```
 
-**说明：**
+**说明**
+
 - `import std.p2pkh` 将库的源码内联展开到用户文件
 - 编译器自动将库函数合并到合约内部，用户可直接按名称调用
-- `ok = verifyP2PKH(...)` 承接库函数返回的布尔值
-- `self.pubKeyHash` 在库函数内部会解析为本合约的成员变量（由部署方在替换占位符时绑定）
-- `verifyP2PKH` 不会出现在输出 ABI 中——ABI 仅包含合约自身的公共函数 `main`
-- 库函数在调用点被内联展开为等价字节码，无额外调用开销
-- 产出的 `lock.hex` 为 `76a9<self.pubKeyHash>88ac`，与标准 BTC P2PKH 字节一致
+- `self.pubKeyHash` 是宿主合约提供的占位符，作为第三个实参传入。
+- 库函数在调用点内联，输出的 ABI 只包含宿主的公共函数 `main`。
+- 小写 `return` 保留验签结果。`lock.asm` 中可看到 `OP_DUP OP_HASH160 <self.pubKeyHash> OP_EQUALVERIFY OP_CHECKSIG`。
 
 ### 8.3 包含结构体的库
 
 ```python
 Library my.utils:
 
-    Struct Signature:
-        r: hex
-        s: hex
+    Struct Limits:
+        minimum: int
+        maximum: int
 
-    def verifyMultiSig(sigs: hex, pubKeys: hex):
-        MultiSigVerify(sigs, pubKeys)
+    def inRange(value: int, bounds: Limits):
+        valid = And(value.Clone() >= bounds.minimum, value <= bounds.maximum)
+        return valid
+
+Contract Example:
+
+    def main(value: int, bounds: Limits):
+        Return inRange(value, bounds)
 ```
 
-```python
-import my.utils
+上面将库和合约写在同一文件中。也可以把 `Library` 部分保存为同目录下的 `utils.ct`，在合约文件开头写 `import "./utils.ct"`。
 
-Contract MultiSigWallet:
+**说明**
 
-    Struct TxInfo:
-        amount: int
-        recipient: hex
-
-    def main(sigs: hex, pubKeys: hex):
-        verifyMultiSig(sigs, pubKeys)
-```
-
-**说明：**
 - 库可同时导出函数和结构体
 - 库结构体与用户合约结构体合并到同一命名空间
-- 同名函数或结构体会触发编译期"duplicate"错误
+- 函数或结构体重名时编译会报错
 
 ### 8.4 编译命令
 
-```bash
-# 设置 stdlib 路径后编译
-APC_STDLIB_PATH=$(pwd)/stdlib ./build/bin/utxo_Interpreter test/wallet.ct
+将第 8.2 节的用户合约保存为仓库根目录下的 `my_wallet.ct`，从根目录运行以下命令。
 
-# 也可通过 user_preferences.json 配置 stdlib 路径
+```bash
+APC_STDLIB_PATH="$PWD/stdlib" ./build/bin/utxo_Interpreter compile my_wallet.ct
 ```
 
-产出 `wallet.json`，其中 `abi` 仅包含用户合约公共函数，`lock.hex` 为标准 P2PKH 验证脚本字节码。
-
----
-
-这些示例严格遵循语法规范和所有权系统，可以作为编写实际业务代码的参考。
+当前目录会生成 `my_wallet.json`。更多导入方式和路径优先级见[模板库系统](../project_doc/LIBRARY_TEMPLATE_SYSTEM.md)。

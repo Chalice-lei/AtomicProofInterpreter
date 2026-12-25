@@ -1067,8 +1067,25 @@ write_case immutable_suffix_padding_collision.ct \
     "        Return(1)" \
     "        Push(0x${PADDING_COLLISION_SUFFIX})"
 
-cp "$REPO_ROOT/scrypt_rewrites/accumulatorMultiSig.ct" \
-    "$TMP_DIR/accumulatorMultiSig.ct"
+write_case accumulatorMultiSig.ct \
+    "Contract AccumulatorMultiSig:" \
+    "    def main(sigs: hex[3], pubKeys: hex[3], masks: bool[3]):" \
+    "        total = Push(0)" \
+    "        SetAlt(total)" \
+    "        for i in Range(2, -1, -1):" \
+    "            if masks[i] == 1:" \
+    "                SetMain(total)" \
+    "                if And(Equal(Hash160(pubKeys[i].Clone()), self.addr[i]), CheckSig(sigs[i], pubKeys[i])):" \
+    "                    total = total + 1" \
+    "                    SetAlt(total)" \
+    "                else:" \
+    "                    total = total + 0" \
+    "                    SetAlt(total)" \
+    "            else:" \
+    "                Delete(pubKeys[i])" \
+    "                Delete(sigs[i])" \
+    "        SetMain(total)" \
+    "        NumEqualVerify(GreaterOrEqual(total, self.threshold), 1)"
 
 expect_success size_borrow.ct
 if grep -q "OP_DUP" "$TMP_DIR/size_borrow.json"; then

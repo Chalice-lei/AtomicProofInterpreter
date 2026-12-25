@@ -22,9 +22,10 @@ write_case() {
 
 run_compile() {
     local file=$1
+    shift
     (
         cd "$TMP_DIR"
-        "$COMPILER" "$file" >"$file.out" 2>"$file.err"
+        "$COMPILER" "$@" "$file" >"$file.out" 2>"$file.err"
     )
 }
 
@@ -32,7 +33,7 @@ expect_success() {
     local file=$1
     local stem=${file%.ct}
 
-    if ! run_compile "$file"; then
+    if ! run_compile "$@"; then
         echo "Expected success for $file" >&2
         sed -n '1,120p' "$TMP_DIR/$file.err" >&2 || true
         sed -n '1,120p' "$TMP_DIR/$file.out" >&2 || true
@@ -1116,8 +1117,22 @@ write_case global_constructor_shadow.ct \
     "    def main():" \
     "        Return 1"
 
-cp "$REPO_ROOT/test/contract_file/op_return_push_padding.ct" \
-    "$TMP_DIR/op_return_push_padding.ct"
+write_case op_return_push_padding.ct \
+    "Contract OpReturnPushPadding:" \
+    "    def main():" \
+    "        Return 0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+# Release writes INFO only to disk. Check the first compile before another
+# case can append an unrelated cleanup to the same log.
+expect_success lifetime_cleanup_profitable.ct --log-level info
+if ! grep -Fq \
+    "Applied 1 lifetime cleanup(s): locking script bytes 9 -> 8" \
+    "$TMP_DIR/lifetime_cleanup_profitable.ct.out" \
+    "$TMP_DIR/lifetime_cleanup_profitable.ct.err" \
+    "$TMP_DIR"/log/*.log; then
+    echo "Expected strict lifetime cleanup candidate to be selected" >&2
+    exit 1
+fi
 
 expect_failure bang.ct "unexpected character '!'"
 expect_success notequal.ct
@@ -1152,7 +1167,6 @@ expect_success static_loop_if.ct
 expect_success runtime_if.ct
 expect_success shallow_copy_assignment.ct
 expect_success shallow_copy_assignment_use.ct
-expect_success lifetime_cleanup_profitable.ct
 expect_success shallow_field_copy_assignment.ct
 expect_success commutative_argument_layout.ct
 expect_success sensitive_argument_layout.ct
@@ -1273,14 +1287,6 @@ if grep -Eq "line 0|:0(:|,)" \
     exit 1
 fi
 expect_success op_return_push_padding.ct
-
-if ! grep -Fq \
-    "Applied 1 lifetime cleanup(s): locking script bytes 9 -> 8" \
-    "$TMP_DIR/lifetime_cleanup_profitable.ct.out" \
-    "$TMP_DIR/lifetime_cleanup_profitable.ct.err"; then
-    echo "Expected strict lifetime cleanup candidate to be selected" >&2
-    exit 1
-fi
 
 if [[ ${APC_BUILD_DEBUGGER:-1} == 1 ]]; then
     (

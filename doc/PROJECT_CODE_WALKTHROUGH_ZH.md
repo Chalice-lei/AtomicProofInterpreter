@@ -1,1663 +1,31 @@
-# AtomicProof Compiler 项目代码走读
+# AtomicProof Interpreter 项目代码走读
 
-这份文档按“结对读代码”的方式理解整个项目：先看全景，再看目录，再沿着启动命令、Pass 流水线、核心模块、调用链和数据流一步步往里走。
+同一份 `.ct` 合约可以编译为脚本，也可以由 AST 解释器直接执行。本文用仓库自带的一个三参数函数，追踪源文件、抽象语法树（AST）、字节码、调试信息和运行时栈之间的关系。读完示例再看[代码结构索引](../project_doc/COMPILER_CODE_STRUCTURE.md)，便于按模块定位源码。
 
-说明：仓库根目录没有发现传统的 `README.md`。本文结合了 `CLAUDE.md`、`docs/zh/overview.md`、`docs/zh/installation.md`、`doc/GRAMMAR_SPECIFICATION.md`、`CMakeLists.txt`、`main.cpp`、`src/` 和 `test/` 下的实际代码来整理。
+## 一、构建并跑通一个例子
 
-## 一、项目全景图
+### 1. 构建入口
 
-### 1. 这个项目是做什么的？
-
-这个项目是一个 C++ 编写的 UTXO 智能合约编译器，可执行产物名在 `CMakeLists.txt` 中是 `utxo_Interpreter`。
-
-它把一种扩展名为 `.ct` 的高级合约语言编译成 Bitcoin Script / BVM 可执行的脚本字节码，并导出 JSON 文件。合约语言风格接近 Python，支持 `Contract`、`Library`、`Struct`、函数、变量声明、条件、循环、内置函数和导入标准库。
-
-关键证据：
-
-- `CMakeLists.txt`：定义项目构建，C++20，可执行文件输出到 `build/bin/utxo_Interpreter`。
-- `main.cpp`：命令行入口，读取 `.ct` 文件，运行 Lexer、Parser、AST 转字节码、优化、导出结果等 Pass。
-- `docs/zh/overview.md`：说明编译流程是源代码到词法分析、语法分析、语义分析、字节码生成、JSON 输出。
-- `doc/GRAMMAR_SPECIFICATION.md`：描述 `.ct` 合约语言语法。
-
-### 2. 它主要解决什么问题？
-
-它解决的是：开发者不直接手写底层 Bitcoin Script，而是用较高层、可读性更好的 `.ct` 合约语言描述 UTXO 合约逻辑，再由编译器生成底层脚本。
-
-这个项目还额外解决了几个工程问题：
-
-- 把源代码拆成 Token、AST、Bytecode 等阶段，降低编译复杂度。
-- 通过 `PreAnalysisVisitor` 做变量所有权和栈安全检查，避免栈值被错误重复使用或被消费后继续使用。
-- 通过 `BytecodePeepholePass` 和 `BytecodeFinalizePass` 做字节码优化和最终填充。
-- 通过调试器相关模块支持交互式 CLI 调试。
-
-### 3. 使用了哪些语言、框架、库和工具？
-
-主要语言：
-
-- C++20：核心编译器、调试器、字节码生成器。
-- Shell：构建、回归测试、发布脚本。
-- `.ct`：项目自己的合约语言和标准库源码。
-
-构建工具：
-
-- CMake：见 `CMakeLists.txt`。
-- Make / Ninja 等 CMake 后端：实际由用户环境决定。
-
-第三方库：
-
-- `nlohmann/json`：JSON 解析与生成，在 `CMakeLists.txt` 中通过系统库、GitHub / Gitee FetchContent 或本地路径引入。
-
-项目内部工具：
-
-- `Logger`：见 `src/log/logger.h` 和 `src/log/logger.cpp`。
-- `ErrorManager`：见 `src/error/error_manager.h` 和 `src/error/error_manager.cpp`。
-- `ConfigManager`：见 `src/config/config_manager.h` 和 `src/config/config_manager.cpp`。
-- Pass 框架：见 `src/pass/pass.h`、`src/pass/pass_context.h`、`src/pass/pass_manager.cpp`。
-
-测试 / 脚本：
-
-- 编译回归测试：`test/compiler_regression/run_compiler_regression.sh`。
-- 调试器回归测试：`test/debugger_regression/run_debugger_regression.sh`。
-- 跨平台构建：`scripts/cross-platform-builder.sh`。
-- 发布打包：`scripts/release-packager.sh`。
-
-### 4. 项目的核心输入是什么？
-
-核心输入是一个 `.ct` 合约源文件。
-
-例如：
-
-- `wallet.ct`
-- `test/contract_file/counter.ct`
-- `test/debugger_regression/debug_line_mapping_basic.ct`
-
-命令行参数也是输入的一部分，主要由 `main.cpp` 的 `parseCommandLineArgs(int argc, char* argv[])` 解析：
-
-- `.ct` 文件路径。
-- `--allow-subscope-altstack` 或 `--asa`。
-- `--debug`。
-- `-d`。
-- `--debug-output` / `--debug-out`。
-- `--log-level`。
-
-配置文件也是辅助输入：
-
-- `user_preferences.json`：由 `ConfigManager::initialize("user_preferences.json")` 读取。
-
-标准库也是编译输入的一部分：
-
-- `stdlib/`：例如 `stdlib/std/p2pkh.ct`。
-- 导入解析由 `ImportResolver::resolveWithMap` 处理。
-
-### 5. 项目的核心输出是什么？
-
-核心输出是一个 JSON 文件，文件名一般是输入 `.ct` 文件的 stem 加 `.json`，由 `ExportResultsPass::execute` 写出。
-
-例如输入：
-
-```text
-test/debugger_regression/debug_line_mapping_basic.ct
-```
-
-如果在某个目录执行编译，输出通常是：
-
-```text
-debug_line_mapping_basic.json
-```
-
-JSON 里主要包含：
-
-- `metadata`：编译器信息、构建信息、源文件信息，来自 `ConfigManager::generateMetadata`。
-- `structs`：结构体定义，来自 `StaticInfoVisitor`。
-- `abi`：公开函数 ABI，来自 `StaticInfoVisitor`。
-- `lock.asm`：可读汇编格式脚本。
-- `lock.hex`：最终脚本十六进制字节码。
-- `unlock`：每个公开函数的解锁参数模板。
-- `constructorParams`：构造参数信息。
-- `functions`：函数信息。
-
-如果启用调试信息，还可能输出 `.debug` 或用户指定的 debug JSON 文件。
-
-### 6. 用一句话总结这个项目的运行模型
-
-这个项目的运行模型是：命令行读取 `.ct` 源文件，经过导入展开、词法分析、语法分析、静态分析、AST 到字节码转换、字节码优化、最终填充和 JSON 导出，生成可供 BVM / Bitcoin Script 执行的合约脚本。
-
-## 二、项目目录结构
-
-### 根目录
-
-```text
-文件/目录：main.cpp
-作用：编译器命令行入口。
-为什么重要：所有普通编译和调试模式都会从这里开始。
-和其他模块的关系：调用 ConfigManager、Logger、ErrorManager，构造 PassContext，注册并运行 LexerPass、ParserPass、ASTToBytecodePass、BytecodePeepholePass、BytecodeFinalizePass、ExportResultsPass。
-```
-
-```text
-文件/目录：CMakeLists.txt
-作用：项目构建配置。
-为什么重要：定义 C++ 标准、可执行文件、源码列表、nlohmann/json 依赖、调试器开关、安装规则和编译宏。
-和其他模块的关系：把 main.cpp、src/ 下的编译器源码、可选 debugger 源码编译成 build/bin/utxo_Interpreter。
-```
-
-```text
-文件/目录：CLAUDE.md
-作用：项目给代码助手看的架构说明。
-为什么重要：它简明列出了构建命令、主要流程、Pass 顺序和关键目录。
-和其他模块的关系：和 main.cpp、CMakeLists.txt、src/ 实际结构基本对应，是快速理解项目的入口文档。
-```
-
-```text
-文件/目录：user_preferences.json
-作用：用户偏好配置文件。
-为什么重要：main.cpp 会调用 ConfigManager::initialize("user_preferences.json") 尝试加载它。
-和其他模块的关系：ConfigManager 提供 getConfigValue，ImportResolver 会读取 paths.stdlib 来寻找标准库路径；当前文件里没有发现 paths.stdlib，所以标准库路径主要靠环境变量、安装路径或 cwd/stdlib。
-```
-
-```text
-文件/目录：wallet.ct、schnorr_demo.ct、test_*.ct
-作用：示例或测试用合约源文件。
-为什么重要：它们展示 .ct 语言的实际写法。
-和其他模块的关系：可以作为 utxo_Interpreter 的输入，经过完整编译流程生成 JSON。
-```
-
-### src/ 核心源码目录
-
-```text
-文件/目录：src/pass/
-作用：Pass 框架。
-为什么重要：项目的编译过程不是一个大函数完成，而是拆成多个 Pass 串起来执行。
-和其他模块的关系：main.cpp 注册 Pass；PassManager 负责依赖排序和执行；PassContext 在 Pass 之间传递 tokens、ast、bytecode、abi 等数据。
-```
-
-关键文件：
-
-- `src/pass/pass.h`：定义抽象类 `Pass`。
-- `src/pass/pass_context.h`：定义 `PassContext`，用字符串 key 和类型保存跨 Pass 数据。
-- `src/pass/pass_manager.cpp`：实现 `PassManager::registerPass`、`PassManager::enablePass`、`PassManager::run`。
-- `src/pass/pass_macros.h`：提供 `REGISTER_PASS` 和 `DECLARE_PASS` 宏。
-
-```text
-文件/目录：src/lexer/
-作用：导入解析、源码预处理、词法分析。
-为什么重要：它是源代码进入编译器后的第一道真正处理。
-和其他模块的关系：LexerPass 调用 ImportResolver 和 Lexer，输出 Token 列表给 ParserPass。
-```
-
-关键文件：
-
-- `src/lexer/import_resolver.h` / `src/lexer/import_resolver.cpp`：处理 `import std.xxx` 和相对路径 import。
-- `src/lexer/lexer.h` / `src/lexer/lexer.cpp`：把源码文本扫描成 Token。
-- `src/lexer/import_resolver.h` / `src/lexer/import_resolver.cpp`：解析 import，并保留源码行映射。
-
-```text
-文件/目录：src/parser/
-作用：语法分析。
-为什么重要：它把 Token 序列转成 AST。
-和其他模块的关系：ParserPass 调用 Parser::parseContract，输出 ContractNode 给 ASTToBytecodePass。
-```
-
-关键文件：
-
-- `src/parser/parser.h` / `src/parser/parser.cpp`：实现 `Parser::parseContract`、`Parser::parseFunction`、`Parser::parseStatement`、`Parser::parseExpression` 等语法解析函数。
-
-```text
-文件/目录：src/ast/
-作用：AST 节点定义和源码位置映射。
-为什么重要：AST 是编译器中间表示，后续静态分析和代码生成都围绕 AST 进行。
-和其他模块的关系：Parser 创建 AST；compiler 目录中的 Visitor 遍历 AST；source_location_mapper 把 import 展开后的行号映射回原始文件。
-```
-
-关键文件：
-
-- `src/ast/ast.h` / `src/ast/ast.cpp`：定义 `ContractNode`、`FunctionNode`、`StructDefNode`、`IfNode`、`ReturnNode`、`LiteralNode` 等。
-- `src/ast/visitor.h`：Visitor 接口。
-- `src/ast/source_location_mapper.h`：处理源码位置映射。
-
-```text
-文件/目录：src/compiler/
-作用：语义分析、静态信息收集、常量折叠、AST 到字节码转换。
-为什么重要：这里是核心业务逻辑最密集的地方。
-和其他模块的关系：ASTToBytecodePass 调用 ASTToBytecodeConverter，Converter 再依次调用多个 Visitor。
-```
-
-关键文件：
-
-- `src/compiler/ast_to_bytecode_converter.h`：`ASTToBytecodeConverter::convert` 是 AST 到字节码转换的总入口。
-- `src/compiler/collect_symbols_visitor.h`：`CollectSymbolsVisitor` 检查函数、结构体、变量名冲突。
-- `src/compiler/static_info_visitor.h`：`StaticInfoVisitor` 生成 ABI、unlock、constructorParams、structs、functions。
-- `src/compiler/pre_analysis_visitor.h` / `.cpp`：`PreAnalysisVisitor` 做变量所有权、消费关系、栈安全和静态循环分析。
-- `src/compiler/constant_folder.h`：`ConstantFolder` 做常量折叠和简单优化。
-- `src/compiler/ast_to_bytecode_visitor.h` / `.cpp`：`ASTToBytecodeVisitor` 负责真正生成字节码。
-
-```text
-文件/目录：src/bytecode/
-作用：字节码、操作码、栈模型、符号表和内置函数。
-为什么重要：这是高级语法最终落到脚本指令的地方。
-和其他模块的关系：ASTToBytecodeVisitor 通过 BytecodeGenerator、Scope、SymbolTable、BuiltinFunctionFactory、OpFunctionFactory 生成最终脚本。
-```
-
-关键文件：
-
-- `src/bytecode/bytecode_generator.h` / `.cpp`：`BytecodeGenerator::emit` 生成指令。
-- `src/bytecode/bytecode_opcodes.h`：定义 `BytOpcode` 和 opcode 到 hex 的映射。
-- `src/bytecode/bytecode_operation_functions.h`：普通内置操作函数工厂，例如 `Hash160`、`CheckSig`、`EqualVerify`。
-- `src/bytecode/bytecode_builtin_function.h`：特殊内置函数工厂，例如 `SetAlt`、`SetMain`、`Clone`、`Range`、`Move`、`Keep`。
-- `src/bytecode/bytecode_builtin_struct.h`：内置对象，例如 `self` 和 `BVM`。
-- `src/bytecode/scope.h` / `.cpp`：面向代码生成的作用域和栈操作封装。
-- `src/bytecode/symtab.h` / `.cpp`：符号表和主栈、altstack、fixed area 状态。
-
-```text
-文件/目录：src/error/
-作用：错误管理。
-为什么重要：词法、语法、语义、类型错误都通过它报告。
-和其他模块的关系：Lexer、Parser、Compiler Visitor、Pass 都可能调用 ErrorManager 或相关错误宏。
-```
-
-关键文件：
-
-- `src/error/error_manager.h` / `.cpp`：`ErrorManager::reportError`、`ErrorManager::hasErrors`、`ErrorManager::printAllErrors`。
-- 错误宏：`LEXICAL_ERROR`、`SYNTAX_ERROR`、`SEMANTIC_ERROR`、`TYPE_ERROR` 等。
-
-```text
-文件/目录：src/log/
-作用：日志。
-为什么重要：编译过程大量使用 LOG_DEBUG、LOG_INFO、LOG_ERROR 等宏。
-和其他模块的关系：main.cpp 初始化 Logger；各模块输出调试信息。
-```
-
-关键文件：
-
-- `src/log/logger.h` / `.cpp`：`Logger::initialize`、`Logger::shutdown`。
-
-```text
-文件/目录：src/config/
-作用：配置和编译器信息。
-为什么重要：读取用户配置，生成 metadata，提供版本、构建类型、git hash 等信息。
-和其他模块的关系：main.cpp 初始化 ConfigManager；ExportResultsPass 通过 ConfigManager 生成 metadata；ImportResolver 通过 ConfigManager 找 stdlib 路径。
-```
-
-关键文件：
-
-- `src/config/config_manager.h` / `.cpp`：`ConfigManager::initialize`、`ConfigManager::generateMetadata`。
-- `src/config/compiler_info.h`：编译期宏封装。
-
-```text
-文件/目录：src/debugger/
-作用：集成 CLI 调试器和 BVM 模拟器。
-为什么重要：启用 BUILD_DEBUGGER 后，用户可以用 --debug 进入交互式调试。
-和其他模块的关系：main.cpp 的 startDebugger 调用 DebuggerCore::compileSource，再交给 BVMSimulator 和 CLIDebugger。
-```
-
-关键文件：
-
-- `src/debugger/core/debugger_core.cpp`：`DebuggerCore::compileSource` 会用同一套 Pass 编译源码并生成调试信息。
-- `src/debugger/interface/cli_debugger.h`：交互式命令入口。
-- `src/debugger/vm/bvm_simulator.*`：执行脚本指令的模拟器。
-
-### stdlib/ 标准库目录
-
-```text
-文件/目录：stdlib/
-作用：.ct 标准库。
-为什么重要：用户合约可以 import 标准库函数，避免重复写常见脚本逻辑。
-和其他模块的关系：ImportResolver 根据 import 语句找到 stdlib 下的 .ct 文件并展开到编译输入中。
-```
-
-典型文件：
-
-- `stdlib/std/p2pkh.ct`：定义 `Library std.p2pkh` 和 `verifyP2PKH`。
-
-### docs/ 与 doc/
-
-```text
-文件/目录：docs/zh/
-作用：面向用户的中文说明文档。
-为什么重要：解释项目概念、安装、测试方式。
-和其他模块的关系：帮助理解代码意图，但不是编译时依赖。
-```
-
-```text
-文件/目录：doc/
-作用：语法、内置函数、内置对象、学习计划等文档。
-为什么重要：解释 .ct 语言和内置 API。
-和其他模块的关系：doc/GRAMMAR_SPECIFICATION.md 对应 Parser 的实现；doc/BUILTIN_FUNCTION_DOC.md 对应 bytecode_operation_functions 和 bytecode_builtin_function 中的函数工厂。
-```
-
-### test/ 测试目录
-
-```text
-文件/目录：test/compiler_regression/
-作用：编译器回归测试。
-为什么重要：它通过编译临时 .ct 用例验证成功、失败、错误信息等行为。
-和其他模块的关系：调用 build/bin/utxo_Interpreter，覆盖 Lexer、Parser、PreAnalysis、Codegen、Export 等完整流程。
-```
-
-关键文件：
-
-- `test/compiler_regression/run_compiler_regression.sh`
-
-```text
-文件/目录：test/debugger_regression/
-作用：调试器回归测试。
-为什么重要：验证 debug info、PC 映射、CLI 调试命令。
-和其他模块的关系：调用编译器的 debug 输出能力和 debugger 模块。
-```
-
-关键文件：
-
-- `test/debugger_regression/run_debugger_regression.sh`
-- `test/debugger_regression/debug_line_mapping_basic.ct`
-
-### scripts/、docker/、.github/
-
-```text
-文件/目录：scripts/
-作用：跨平台构建、发布打包、快速发布。
-为什么重要：面向构建和交付。
-和其他模块的关系：调用 CMake 构建 utxo_Interpreter，并把 bin 和 stdlib 打包。
-```
-
-```text
-文件/目录：docker/
-作用：Docker 构建环境。
-为什么重要：提供统一的 Ubuntu 22.04 跨平台构建环境。
-和其他模块的关系：运行 scripts/cross-platform-builder.sh 或发布相关脚本。
-```
-
-```text
-文件/目录：.github/workflows/
-作用：GitHub Actions 工作流。
-为什么重要：对 push / PR 做变更检测、构建和通知。
-和其他模块的关系：代码变更时会安装编译器依赖并运行构建脚本。
-```
-
-## 三、项目启动流程
-
-这里的“启动”指启动编译器去编译一个 `.ct` 文件。
-
-### 第 1 步：构建项目
-
-文档和 `CLAUDE.md` 中给出的典型构建方式是：
+从仓库根目录执行。以下命令假定使用 Bash 和单配置生成器。
 
 ```bash
-mkdir build
-cd build
-cmake ..
-cmake --build . -j
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON -DBUILD_DEBUGGER=ON
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+./build/bin/utxo_Interpreter --help
 ```
 
-构建配置来自：
+[CMakeLists.txt](../CMakeLists.txt) 定义了 CMake 项目 `utxo_interpreter`，要求 CMake 3.28 及以上和 C++20。单配置构建默认采用 Release，上面的命令显式选择 Debug，便于复核编译日志。静态库 `apc_core` 包含编译器、解释器、两个 REPL 及启用的调试器组件。`main.cpp` 链接该库生成 `utxo_Interpreter`。
 
-- `CMakeLists.txt`
+- `BUILD_TESTING` 默认关闭，开启后由 [test/CMakeLists.txt](../test/CMakeLists.txt) 注册[自动化测试](../test/README.md)。教程和手工示例见 [contracts/](../contracts/README.md)。
+- `BUILD_DEBUGGER` 默认开启，定义 `ENABLE_DEBUGGER`，引入线程支持、BVM 模拟器和 `BytecodeRunner`。`run`、交互调试、JSONL 调试和调试信息导出需要这些组件。关闭后仍可编译普通合约和执行 `ast`。
+- 默认通过 CMake 获取 `nlohmann/json`。离线构建见[本地 JSON 依赖配置](../project_doc/local_json_setup.md)。检测到 readline 时，`shell` 可使用它读取交互输入。
 
-构建产物通常是：
+### 2. 在独立目录里生成文件
 
-```text
-build/bin/utxo_Interpreter
-```
+示例来自 [debug_line_mapping_basic.ct](../test/debugger_regression/debug_line_mapping_basic.ct)。原文件的前五行是注释，下面保留函数主体，后文的行号均对应原文件。
 
-### 第 2 步：用户执行编译命令
-
-典型命令：
-
-```bash
-./build/bin/utxo_Interpreter test/contract_file/counter.ct
-```
-
-或者在 `build/` 目录内：
-
-```bash
-./bin/utxo_Interpreter ../test/contract_file/counter.ct
-```
-
-调试模式：
-
-```bash
-./build/bin/utxo_Interpreter --debug test/contract_file/counter.ct
-```
-
-输出 debug 信息：
-
-```bash
-./build/bin/utxo_Interpreter -d test/contract_file/counter.ct
-./build/bin/utxo_Interpreter --debug-output counter.debug.json test/contract_file/counter.ct
-```
-
-### 第 3 步：命令进入 main.cpp
-
-入口文件：
-
-- `main.cpp`
-
-入口函数：
-
-- `int main(int argc, char* argv[])`
-
-第一件重要的事是解析命令行参数：
-
-- `parseCommandLineArgs(int argc, char* argv[])`
-
-这个函数会识别：
-
-- `-h` / `--help` / `help`
-- `-v` / `--version`
-- `-l` / `--log-level`
-- `--allow-subscope-altstack` / `--asa`
-- `--debug`
-- `-d`
-- `--debug-output` / `--debug-out`
-- `--stack-trace-output`
-- 输入 `.ct` 文件
-
-它还会检查输入文件扩展名必须是 `.ct`。
-
-### 第 4 步：初始化日志和配置
-
-`main.cpp` 会初始化日志：
-
-- `Logger::getInstance().initialize(...)`
-
-然后初始化配置：
-
-- `ConfigManager::getInstance().initialize("user_preferences.json")`
-
-配置加载失败不一定阻止编译，因为 `ConfigManager` 对缺失配置有容忍逻辑。
-
-### 第 5 步：读取源文件
-
-`main.cpp` 会检查：
-
-- 文件是否存在。
-- 是否是普通文件。
-- 是否为空。
-
-然后以二进制方式读入字符串：
-
-```cpp
-std::string tbc_file((std::istreambuf_iterator<char>(file)),
-                     std::istreambuf_iterator<char>());
-```
-
-这个字符串后面会放到 `PassContext`，key 是：
-
-```text
-source_code
-```
-
-### 第 6 步：如果是调试模式，进入 debugger 流程
-
-如果命令行带 `--debug`，`main.cpp` 会走：
-
-- `startDebugger(args.filename, tbc_file)`
-
-这个函数只在启用 `ENABLE_DEBUGGER` 时可用。它大致会做：
-
-- 设置错误管理器。
-- 选择语言。
-- 调用 `DebuggerCore::compileSource` 编译源码并生成 debug info。
-- 创建 `BVMSimulator`。
-- 创建 `BreakpointManager`。
-- 读取用户选择的函数和参数。
-- 启动 `CLIDebugger::run`。
-
-调试流程和普通编译共用核心 Pass，只是增加了 debug 信息和交互执行。
-
-### 第 6.1 步：生成栈变化可视化 trace
-
-如果想在浏览器里看每条字节码执行前后的主栈和 altstack 变化，可以使用 `run` 子命令导出栈 trace：
-
-```bash
-./build/bin/utxo_Interpreter run test/debugger_regression/debug_stack_visualizer_alt.ct test_alt_roundtrip 5 --stack-trace-output stack_trace.json
-```
-
-生成的 `stack_trace.json` 包含：
-
-- step index、PC、opcode、operand。
-- source file、source line、function name。
-- main stack before / after。
-- alt stack before / after。
-- pushed、popped、main <-> alt moved 元素摘要。
-
-推荐在 VS Code 里打开：
-
-```text
-tools/vscode_stack_visualizer
-```
-
-用 VS Code 的 `Developer: Install Extension from Location...` 选择该目录，或作为扩展开发目录运行，然后执行命令：
-
-```text
-AtomicProof: Visualize Active Stack Trace
-```
-
-也可以直接执行：
-
-```text
-AtomicProof: Generate Stack Trace and Visualize
-```
-
-让扩展调用 `build/bin/utxo_Interpreter` 生成 trace 并自动打开 Webview。
-
-Webview 左侧显示源码并高亮当前行，中间显示当前 step / PC / 指令和完整 JSON，右侧用 Top 在上方的两个竖向栈展示 Main Stack 和 Alt Stack。Diff 模式会用绿色标出 push、红色标出 pop/drop、黄色或蓝色标出 main stack 和 altstack 之间的移动。
-
-### 第 7 步：普通编译模式创建 PassContext
-
-普通模式下，`main.cpp` 创建：
-
-- `PassContext pipelineData`
-
-并写入关键数据：
-
-- `code_file_name`：输入文件 stem。
-- `source_file_path`：输入文件路径。
-- `source_code`：源代码内容。
-- `allow_subscope_altstack`：是否允许子作用域 altstack。
-- `enable_debug`：是否输出 debug 信息。
-- `debug_output_file`：用户指定的 debug 输出文件，可选。
-
-这些 key 会在后续 Pass 中被读取。
-
-### 第 8 步：注册并启用编译 Pass
-
-`main.cpp` 使用宏注册 Pass：
-
-- `LexerPass`
-- `ParserPass`
-- `ASTToBytecodePass`
-- `BytecodePeepholePass`
-- `BytecodeFinalizePass`
-- `ExportResultsPass`
-
-对应文件：
-
-- `src/lexer_pass.h`
-- `src/parser_pass.h`
-- `src/ast_to_bytecode_pass.h`
-- `src/bytecode_peephole_pass.h`
-- `src/bytecode_finalize_pass.h`
-- `src/export_results_pass.h`
-
-### 第 9 步：PassManager 运行流水线
-
-调用点：
-
-- `pm.run(pipelineData)`
-
-实现位置：
-
-- `src/pass/pass_manager.cpp`
-
-核心函数：
-
-- `PassManager::run(PassContext& context)`
-- `PassManager::resolveDependencies(...)`
-- `PassManager::executePass(...)`
-
-Pass 会按依赖顺序执行：
-
-```text
-LexerPass
--> ParserPass
--> ASTToBytecodePass
--> BytecodePeepholePass
--> BytecodeFinalizePass
--> ExportResultsPass
-```
-
-### 第 10 步：LexerPass 展开 import 并生成 Token
-
-文件：
-
-- `src/lexer_pass.h`
-
-函数：
-
-- `LexerPass::execute(PassContext& context)`
-
-做的事：
-
-1. 从 `PassContext` 取 `source_code` 和 `source_file_path`。
-2. 创建 `ImportResolver`。
-3. 调用 `ImportResolver::resolveWithMap` 展开标准库和相对 import。
-4. 设置 `ErrorManager` 的 SourceMap。
-5. 创建 `Lexer`。
-6. 调用 `Lexer::tokenize` 生成 token 列表。
-7. 把 token 列表写回 `PassContext`，key 是 `tokens`。
-
-### 第 11 步：ParserPass 生成 AST
-
-文件：
-
-- `src/parser_pass.h`
-
-函数：
-
-- `ParserPass::execute(PassContext& context)`
-
-做的事：
-
-1. 从 `PassContext` 取 `tokens`。
-2. 创建 `Parser`。
-3. 调用 `Parser::parseContract`。
-4. 对 AST 应用源码映射。
-5. 把 AST 写回 `PassContext`，key 是 `ast`。
-
-### 第 12 步：ASTToBytecodePass 做核心编译
-
-文件：
-
-- `src/ast_to_bytecode_pass.h`
-
-函数：
-
-- `ASTToBytecodePass::execute(PassContext& context)`
-
-做的事：
-
-1. 从 `PassContext` 取 `ast`。
-2. 把 `ContractNode::libraries` 中的库函数合并到 `members`。
-3. 创建 `ASTToBytecodeConverter`。
-4. 调用 `ASTToBytecodeConverter::convert`。
-5. 收集 ABI、unlock、constructorParams、structs、functions。
-6. 写回 `PassContext`。
-
-重要细节：
-
-- 字节码数据写入 key 名是 `"bytcode"`，这是当前代码里的拼写，不是 `"bytecode"`。
-
-### 第 13 步：BytecodePeepholePass 做局部优化
-
-文件：
-
-- `src/bytecode_peephole_pass.h`
-
-函数：
-
-- `BytecodePeepholePass::execute(PassContext& context)`
-- `BytecodePeepholePass::runOnePass(...)`
-
-它会优化一些相邻指令模式，例如：
-
-- `OP_DUP OP_DROP` 删除。
-- `OP_SWAP OP_SWAP` 删除。
-- `OP_DROP OP_DROP` 合并成 `OP_2DROP`。
-- `OP_NOT OP_NOT` 合并成 `OP_0NOTEQUAL`。
-
-### 第 14 步：BytecodeFinalizePass 做最终填充
-
-文件：
-
-- `src/bytecode_finalize_pass.h`
-
-函数：
-
-- `BytecodeFinalizePass::execute(PassContext& context)`
-
-它会：
-
-1. 找到最后一个 `OP_RETURN`。
-2. 计算有效脚本长度。
-3. 用 `OP_INVALIDOPCODE` 填充，使脚本按 64 字节对齐。
-4. 保留必要的后缀。
-
-### 第 15 步：ExportResultsPass 导出 JSON
-
-文件：
-
-- `src/export_results_pass.h`
-
-函数：
-
-- `ExportResultsPass::execute(PassContext& context)`
-
-它会：
-
-1. 从 `PassContext` 取 `"bytcode"`。
-2. 拼接指令 hex。
-3. 调用 `tbc::script_decoder::hex_to_asm` 生成 asm。
-4. 调用 `ConfigManager::generateMetadata` 生成 metadata。
-5. 写出 `<code_file_name>.json`。
-
-## 四、深入讲核心代码逻辑
-
-### 1. main.cpp：命令行和总控入口
-
-负责什么：
-
-- 解析命令行。
-- 初始化日志、配置、错误管理。
-- 读取 `.ct` 文件。
-- 根据参数选择普通编译或调试模式。
-- 创建并运行 Pass 流水线。
-
-主要函数：
-
-- `parseCommandLineArgs(int argc, char* argv[])`
-- `main(int argc, char* argv[])`
-- `startDebugger(...)`
-- `promptForFunctionParameters(...)`
-- `parseOneInput(...)`
-
-输入：
-
-- 命令行参数。
-- `.ct` 文件路径。
-- 可选配置文件。
-
-关键处理：
-
-- `parseCommandLineArgs` 校验 `.ct` 扩展名。
-- `main` 读取源码，填充 `PassContext`。
-- 普通模式调用 `PassManager::run`。
-- 调试模式调用 `startDebugger`。
-
-输出：
-
-- 普通模式输出 JSON。
-- 调试模式进入 CLI 调试器。
-- 出错时返回非零状态码。
-
-调用其他模块：
-
-- `Logger`
-- `ConfigManager`
-- `ErrorManager`
-- `PassManager`
-- 各个 Pass
-- debugger 模块
-
-理解重点：
-
-- `main.cpp` 本身不做编译细节，只负责把输入放进 `PassContext`，再让 Pass 流水线工作。
-
-### 2. Pass 框架：编译流水线骨架
-
-负责什么：
-
-- 管理编译阶段。
-- 解决 Pass 依赖。
-- 按顺序执行 Pass。
-- 让不同 Pass 通过 `PassContext` 交换数据。
-
-主要文件和函数：
-
-- `src/pass/pass.h`：`class Pass`
-- `src/pass/pass_context.h`：`PassContext::set`、`PassContext::get`、`PassContext::tryGet`
-- `src/pass/pass_manager.cpp`：`PassManager::registerPass`、`PassManager::enablePass`、`PassManager::run`
-
-输入：
-
-- 已注册的 Pass。
-- `PassContext`。
-
-关键处理：
-
-- 根据 `getDependencies()` 解析依赖。
-- 每个 Pass 执行 `initialize`、`execute`、`finalize`。
-
-输出：
-
-- 被不断补充的 `PassContext`。
-
-调用其他模块：
-
-- 不直接知道 Lexer、Parser 细节，只调用 Pass 抽象接口。
-
-理解重点：
-
-- 这是项目的“流水线发动机”。
-- 想知道编译阶段顺序，看 Pass 的依赖关系最直接。
-
-### 3. LexerPass / ImportResolver / Lexer：源码到 Token
-
-负责什么：
-
-- 展开 import。
-- 建立源码映射。
-- 把字符流扫描为 Token。
-
-主要文件和函数：
-
-- `src/lexer_pass.h`：`LexerPass::execute`
-- `src/lexer/import_resolver.cpp`：`ImportResolver::resolveWithMap`
-- `src/lexer/lexer.cpp`：`Lexer::tokenize`、`Lexer::scanToken`、`Lexer::handleIndentation`、`Lexer::readAlphaNumeric`、`Lexer::readString`
-
-输入：
-
-- `source_code`
-- `source_file_path`
-
-关键处理：
-
-- `ImportResolver::resolveWithMap` 支持：
-  - `import std.p2pkh`
-  - `import "./relative.ct"`
-- `ImportResolver` 会避免重复 import，并处理循环 import。
-- `Lexer::tokenize` 扫描源码，生成 Token。
-- `Lexer::handleIndentation` 生成类似 Python 的 `INDENT` / `DEDENT`。
-- `Lexer::readAlphaNumeric` 识别关键字、类型、数字、标识符。
-- `Lexer::readString` 识别字符串，也会把部分比特币地址识别成地址 Token。
-
-输出：
-
-- `std::vector<Token>`
-- SourceMap
-
-调用其他模块：
-
-- `ErrorManager`
-- `ConfigManager`
-
-理解重点：
-
-- import 展开发生在词法分析之前。
-- 源码位置映射很重要，因为错误信息和调试信息需要映射回原文件。
-
-### 4. Parser：Token 到 AST
-
-负责什么：
-
-- 把 Token 序列解析成 AST。
-
-主要文件和函数：
-
-- `src/parser_pass.h`：`ParserPass::execute`
-- `src/parser/parser.cpp`：`Parser::parseContract`
-- `src/parser/parser.cpp`：`Parser::parseLibrary`
-- `src/parser/parser.cpp`：`Parser::parseFunction`
-- `src/parser/parser.cpp`：`Parser::parseStatement`
-- `src/parser/parser.cpp`：`Parser::parseExpression`
-- `src/parser/parser.cpp`：`Parser::parsePrimary`
-
-输入：
-
-- Token 列表。
-
-关键处理：
-
-- `Parser::parseContract` 要求最终有一个 `Contract`。
-- `Parser::parseLibrary` 支持库定义，但库必须在合约之前。
-- `Parser::parseFunction` 解析函数名、参数、返回类型和函数体。
-- `Parser::parseStatement` 分派解析 if、for、return、变量声明、赋值、表达式语句等。
-- `Parser::parseExpression` 解析表达式和运算符优先级。
-
-输出：
-
-- `ContractNode`
-
-调用其他模块：
-
-- AST 节点类。
-- `ErrorManager`。
-
-理解重点：
-
-- 这个项目的 AST 类型定义在 `src/ast/ast.h`。
-- 大写 `Return(...)` 和小写 `return ...` 语义不同：
-  - 大写 `Return` 会生成脚本里的 `OP_RETURN`。
-  - 小写 `return` 用于返回值传递，常见于私有函数或库函数。
-
-### 5. AST 节点：编译器的中间表示
-
-负责什么：
-
-- 表达合约代码的结构。
-
-主要文件：
-
-- `src/ast/ast.h`
-- `src/ast/ast.cpp`
-- `src/ast/visitor.h`
-
-主要节点：
-
-- `ContractNode`
-- `LibraryNode`
-- `FunctionNode`
-- `ConstructorNode`
-- `StructDefNode`
-- `BlockNode`
-- `IfNode`
-- `ForNode`
-- `AssignNode`
-- `VarDeclNode`
-- `ReturnNode`
-- `LiteralNode`
-- `IdentifierNode`
-- `CallNode`
-- `MethodCallNode`
-- `OpNode`
-- `FieldAccessNode`
-- `IndexAccessNode`
-
-输入：
-
-- Parser 根据 Token 创建 AST。
-
-关键处理：
-
-- AST 自身主要保存结构。
-- 实际语义由 Visitor 完成。
-
-输出：
-
-- 后续 Visitor 遍历的树结构。
-
-调用其他模块：
-
-- Parser 创建 AST。
-- Compiler Visitor 读取 AST。
-
-理解重点：
-
-- 读 AST 时要先分清“语句节点”和“表达式节点”。
-- 后续很多编译逻辑都是 `visit(XxxNode&)`。
-
-### 6. ASTToBytecodeConverter：核心编译总入口
-
-负责什么：
-
-- 把 AST 转成字节码的总协调器。
-
-文件：
-
-- `src/compiler/ast_to_bytecode_converter.h`
-
-主要函数：
-
-- `ASTToBytecodeConverter::convert(ContractNode& ast, bool allowSubscopeAltstack)`
-
-输入：
-
-- `ContractNode`
-- `allowSubscopeAltstack`
-
-关键处理顺序：
-
-1. `CollectSymbolsVisitor::checkUniqueness`
-2. `StaticInfoVisitor::visit`
-3. `PreAnalysisVisitor::analyze`
-4. `ConstantFolder::fold`
-5. `ASTToBytecodeVisitor::visit`
-
-输出：
-
-- `std::pair<std::vector<std::string>, std::unordered_map<std::string, std::string>>`
-
-其中：
-
-- vector 是生成的字节码指令。
-- map 是 unlock 模板。
-
-调用其他模块：
-
-- `CollectSymbolsVisitor`
-- `StaticInfoVisitor`
-- `PreAnalysisVisitor`
-- `ConstantFolder`
-- `ASTToBytecodeVisitor`
-- `BytecodeGenerator`
-
-理解重点：
-
-- 这里是从 AST 到 Bytecode 的核心编译阶段入口。
-- 代码生成之前会先做静态检查和常量折叠。
-
-### 7. CollectSymbolsVisitor：符号唯一性检查
-
-负责什么：
-
-- 检查函数、结构体、变量名是否冲突。
-- 收集结构体定义。
-
-文件：
-
-- `src/compiler/collect_symbols_visitor.h`
-
-主要函数 / 方法：
-
-- `CollectSymbolsVisitor::checkUniqueness`
-- `CollectSymbolsVisitor::visit(ContractNode&)`
-- `CollectSymbolsVisitor::visit(FunctionNode&)`
-- `CollectSymbolsVisitor::visit(StructDefNode&)`
-
-输入：
-
-- AST。
-
-关键处理：
-
-- 检查重复函数。
-- 检查重复结构体。
-- 检查变量名是否和结构体名冲突。
-
-输出：
-
-- 结构体定义集合。
-- 错误信息。
-
-调用其他模块：
-
-- AST Visitor。
-- `ErrorManager`。
-
-理解重点：
-
-- 它还不做复杂类型推断，主要是符号层面的基础检查。
-
-### 8. StaticInfoVisitor：生成 ABI 和静态元信息
-
-负责什么：
-
-- 生成导出 JSON 中的 ABI、unlock、constructorParams、structs、functions。
-
-文件：
-
-- `src/compiler/static_info_visitor.h`
-
-主要函数：
-
-- `StaticInfoVisitor::visit(ContractNode&)`
-- `StaticInfoVisitor::visit(FunctionNode&)`
-- `StaticInfoVisitor::visit(ConstructorNode&)`
-- `StaticInfoVisitor::visit(StructDefNode&)`
-
-输入：
-
-- AST。
-
-关键处理：
-
-- 公开函数加入 ABI。
-- 以下函数不作为公开 ABI：
-  - 名字以下划线开头的函数。
-  - 来自 Library 的函数。
-- 函数参数写入 ABI。
-- `unlock` 模板按参数生成，例如 `<signature><pubKey>`。
-- 构造参数写入 `constructorParams`。
-- 结构体写入 `structs`。
-
-输出：
-
-- `json abi`
-- `json unlock`
-- `json constructorParams`
-- `json structs`
-- `json allFunctions`
-
-调用其他模块：
-
-- AST Visitor。
-- nlohmann/json。
-
-理解重点：
-
-- ABI 不是从最终字节码反推的，而是在 AST 阶段根据函数定义生成的。
-
-### 9. PreAnalysisVisitor：所有权和栈安全检查
-
-负责什么：
-
-- 分析变量是否被正确使用。
-- 检查变量是否被消费后再次使用。
-- 处理 `.Clone()`、`Move`、`SetAlt`、`SetMain` 等特殊语义。
-- 分析静态 `Range` 循环。
-
-文件：
-
-- `src/compiler/pre_analysis_visitor.h`
-- `src/compiler/pre_analysis_visitor.cpp`
-
-主要函数：
-
-- `PreAnalysisVisitor::analyze`
-- `PreAnalysisVisitor::visit(FunctionNode&)`
-- `PreAnalysisVisitor::visit(IfNode&)`
-- `PreAnalysisVisitor::visit(ForNode&)`
-- `PreAnalysisVisitor::visit(CallNode&)`
-- `PreAnalysisVisitor::visit(MethodCallNode&)`
-- `PreAnalysisVisitor::useVariable`
-- `PreAnalysisVisitor::consumeVariable`
-
-输入：
-
-- AST。
-- `allowSubscopeAltstack`。
-
-关键处理：
-
-- 函数参数声明为变量。
-- 变量使用后状态变化。
-- 一些内置函数会消费参数，例如 `Hash160`、`CheckSig`、`Sha256`。
-- `.Clone()` 表示复制，避免直接消费原变量。
-- `ForNode` 目前主要支持 `Range(...)` 的静态循环，并记录静态迭代值。
-- `IfNode` 会分别分析两个分支并合并变量状态。
-
-输出：
-
-- 静态检查通过 / 失败。
-- For 循环静态展开信息。
-- 错误信息。
-
-调用其他模块：
-
-- AST。
-- `ErrorManager`。
-
-理解重点：
-
-- 这是理解项目的关键模块之一。
-- 它的思想很像：栈上的值很多时候只能“移动”一次，除非显式 Clone。
-- 如果后面代码生成报奇怪的栈问题，通常要先回来看这里。
-
-### 10. ConstantFolder：常量折叠
-
-负责什么：
-
-- 在代码生成前做一些 AST 级别优化。
-
-文件：
-
-- `src/compiler/constant_folder.h`
-
-主要函数：
-
-- `ConstantFolder::fold`
-
-输入：
-
-- AST。
-
-关键处理：
-
-- 折叠纯数字表达式。
-- 简单常量传播。
-- 删除永远不会执行的分支或循环。
-- 处理除零错误。
-
-输出：
-
-- 被改写或优化过的 AST。
-
-调用其他模块：
-
-- AST。
-- `ErrorManager`。
-
-理解重点：
-
-- 它发生在 `PreAnalysisVisitor` 之后、`ASTToBytecodeVisitor` 之前。
-- 所以真正生成字节码时看到的 AST 可能已经被优化。
-
-### 11. ASTToBytecodeVisitor：真正生成字节码
-
-负责什么：
-
-- 遍历 AST，根据合约语义生成脚本指令。
-
-文件：
-
-- `src/compiler/ast_to_bytecode_visitor.h`
-- `src/compiler/ast_to_bytecode_visitor.cpp`
-
-主要函数：
-
-- `ASTToBytecodeVisitor::visit(ContractNode&)`
-- `ASTToBytecodeVisitor::visit(FunctionNode&)`
-- `ASTToBytecodeVisitor::visit(BlockNode&)`
-- `ASTToBytecodeVisitor::visit(IfNode&)`
-- `ASTToBytecodeVisitor::visit(ForNode&)`
-- `ASTToBytecodeVisitor::visit(VarDeclNode&)`
-- `ASTToBytecodeVisitor::visit(AssignNode&)`
-- `ASTToBytecodeVisitor::visit(ReturnNode&)`
-- `ASTToBytecodeVisitor::visit(LiteralNode&)`
-- `ASTToBytecodeVisitor::visit(IdentifierNode&)`
-- `ASTToBytecodeVisitor::visit(OpNode&)`
-- `ASTToBytecodeVisitor::visit(CallNode&)`
-- `ASTToBytecodeVisitor::visit(MethodCallNode&)`
-- `ASTToBytecodeVisitor::processGenericFunctionCall`
-- `ASTToBytecodeVisitor::privateFunctionResolution`
-- `ASTToBytecodeVisitor::adjustStackToMatch`
-
-输入：
-
-- AST。
-- `BytecodeGenerator`。
-- 符号表 / 栈状态。
-
-关键处理：
-
-- 公开函数会生成 unlock 模板和对应脚本。
-- 私有函数和库函数不会单独输出，而是在调用处内联。
-- 表达式会根据当前栈位置生成 `OP_ROLL`、`OP_PICK`、`OP_SWAP` 等指令来调整栈。
-- 内置函数通过 `OpFunctionFactory` 或 `BuiltinFunctionFactory` 转换成 opcode。
-- 大写 `Return(...)` 会生成返回表达式和 `OP_RETURN`。
-- 小写 `return` 会保留当前栈上的返回值，供调用者继续使用。
-- `IfNode` 会生成 `OP_IF` / `OP_NOTIF` 和 `OP_ENDIF`，并校验两个分支的栈状态。
-- `ForNode` 使用 `PreAnalysisVisitor` 提前计算好的静态迭代信息展开循环。
-
-输出：
-
-- 字节码指令列表。
-- unlock 模板。
-- 调试信息。
-
-调用其他模块：
-
-- `BytecodeGenerator`
-- `Scope`
-- `SymbolTable`
-- `OpFunctionFactory`
-- `BuiltinFunctionFactory`
-- `BuiltinStruct`
-- `ErrorManager`
-
-理解重点：
-
-- 这是最核心、最复杂的代码生成模块。
-- 它不是简单地“看到表达式就发 opcode”，而是一直维护一套栈模型。
-
-### 12. BytecodeGenerator：指令输出器
-
-负责什么：
-
-- 把 opcode、hex、占位符等规范化成指令列表。
-
-文件：
-
-- `src/bytecode/bytecode_generator.h`
-- `src/bytecode/bytecode_generator.cpp`
-
-主要函数：
-
-- `BytecodeGenerator::emit(BytOpcode opcode)`
-- `BytecodeGenerator::emit(BytOpcode opcode, const std::string& operand)`
-- `BytecodeGenerator::emit(const std::string& hex)`
-- `BytecodeGenerator::emitUnlock`
-- `BytecodeGenerator::emitUnlockName`
-- `BytecodeGenerator::instructions`
-
-输入：
-
-- opcode 枚举。
-- 十六进制脚本片段。
-- `<param>` 这类占位符。
-
-关键处理：
-
-- opcode 枚举转成 hex。
-- 十六进制脚本按 pushdata 或 opcode 边界拆分。
-- `<self.X>` 或 `<param>` 这类非 hex 占位符保留为独立指令。
-
-输出：
-
-- `std::vector<std::string>` 指令列表。
-
-调用其他模块：
-
-- `bytecode_opcodes.h`
-
-理解重点：
-
-- 这里生成的是中间形态的“指令字符串列表”，最后由 `ExportResultsPass` 拼成 hex 和 asm。
-
-### 13. Scope / SymbolTable：编译期栈模型
-
-负责什么：
-
-- 维护主栈、altstack、fixed area 和符号绑定。
-- 帮助代码生成器知道某个变量现在在栈的什么位置。
-
-文件：
-
-- `src/bytecode/scope.h`
-- `src/bytecode/scope.cpp`
-- `src/bytecode/symtab.h`
-- `src/bytecode/symtab.cpp`
-
-主要函数：
-
-- `Scope::push`
-- `Scope::pop`
-- `Scope::roll`
-- `Scope::pick`
-- `Scope::dropAt`
-- `Scope::defineSymbol`
-- `Scope::defineArray`
-- `Scope::defineCompoundType`
-- `SymbolTable::getPos`
-- `SymbolTable::compareStackState`
-
-输入：
-
-- 变量名。
-- 类型。
-- 数据来源。
-- 栈操作请求。
-
-关键处理：
-
-- 主栈 top 是最近生成或使用的值。
-- `getPos` 用于找变量相对栈顶的位置。
-- `roll` / `pick` / `dropAt` 会改变栈状态并对应生成脚本操作。
-- `compareStackState` 用于 if 分支后比较两个分支的栈是否一致。
-
-输出：
-
-- 更新后的栈状态。
-- 给代码生成器的位置信息。
-
-调用其他模块：
-
-- `OpStack`
-- `StackElement`
-
-理解重点：
-
-- 读 `ASTToBytecodeVisitor` 时如果看不懂为什么发出某个 `OP_ROLL`，通常要结合 `Scope::getPos`、`Scope::roll` 和当前符号表一起看。
-
-### 14. 内置函数和内置对象
-
-负责什么：
-
-- 把合约里的高级函数名映射到底层脚本 opcode。
-
-主要文件：
-
-- `src/bytecode/bytecode_operation_functions.h`
-- `src/bytecode/bytecode_builtin_function.h`
-- `src/bytecode/bytecode_builtin_struct.h`
-
-主要类 / 函数：
-
-- `OpFunctionFactory::createFunction`
-- `BuiltinFunctionFactory::createFunction`
-- `BuiltinStruct::getMember`
-
-输入：
-
-- 函数名，例如 `Hash160`、`CheckSig`、`EqualVerify`、`SetAlt`、`Clone`。
-- 参数列表。
-
-关键处理：
-
-- 普通 opcode 函数由 `OpFunctionFactory` 处理。
-- 特殊语义函数由 `BuiltinFunctionFactory` 处理。
-- `self` 和 `BVM` 成员访问由 `bytecode_builtin_struct.h` 处理。
-
-输出：
-
-- opcode hex。
-- 栈状态变化。
-
-调用其他模块：
-
-- `ASTToBytecodeVisitor::processGenericFunctionCall`
-- `PreAnalysisVisitor::visit(CallNode&)`
-
-理解重点：
-
-- 如果要新增一个内置函数，通常不能只改一个地方：
-  - 可能要改文档 `doc/BUILTIN_FUNCTION_DOC.md`。
-  - 可能要改 `OpFunctionFactory` 或 `BuiltinFunctionFactory`。
-  - 可能要改 `PreAnalysisVisitor` 的消费规则。
-  - 可能要补测试。
-
-### 15. ExportResultsPass：最终输出
-
-负责什么：
-
-- 把编译结果写成 JSON。
-
-文件：
-
-- `src/export_results_pass.h`
-
-主要函数：
-
-- `ExportResultsPass::execute`
-
-输入：
-
-- `"bytcode"`
-- `abi`
-- `unlock`
-- `constructorParams`
-- `structs`
-- `all_functions`
-- `code_file_name`
-
-关键处理：
-
-- 跳过注释类指令。
-- 拼接 lock hex。
-- 转成 lock asm。
-- 生成 metadata。
-- 写文件。
-
-输出：
-
-- `<code_file_name>.json`
-
-调用其他模块：
-
-- `ConfigManager::generateMetadata`
-- `tbc::script_decoder::hex_to_asm`
-- nlohmann/json
-
-理解重点：
-
-- 如果编译成功但输出 JSON 内容不对，最后一定要看这里。
-
-## 五、关键调用链
-
-### 普通编译调用链
-
-```text
-用户命令
--> main.cpp::main
--> main.cpp::parseCommandLineArgs
--> Logger::initialize
--> ConfigManager::initialize
--> 读取 .ct 源文件
--> 创建 PassContext
--> PassManager::registerPass / enablePass
--> PassManager::run
--> LexerPass::execute
--> ImportResolver::resolveWithMap
--> Lexer::tokenize
--> ParserPass::execute
--> Parser::parseContract
--> ASTToBytecodePass::execute
--> ASTToBytecodeConverter::convert
--> CollectSymbolsVisitor::checkUniqueness
--> StaticInfoVisitor::visit
--> PreAnalysisVisitor::analyze
--> ConstantFolder::fold
--> ASTToBytecodeVisitor::visit
--> BytecodeGenerator::emit
--> BytecodePeepholePass::execute
--> BytecodeFinalizePass::execute
--> ExportResultsPass::execute
--> 写出 <contract>.json
-```
-
-### import 标准库调用链
-
-```text
-.ct 源码里的 import std.p2pkh
--> LexerPass::execute
--> ImportResolver::resolveWithMap
--> ImportResolver 查找 stdlib 根目录
--> 读取 stdlib/std/p2pkh.ct
--> 展开 Library std.p2pkh
--> Lexer::tokenize
--> Parser::parseLibrary
--> ASTToBytecodePass 把 library members 合并到 contract members
--> ASTToBytecodeVisitor 遇到库函数调用时内联处理
-```
-
-### 公开函数编译调用链
-
-```text
-ContractNode
--> ASTToBytecodeVisitor::visit(ContractNode&)
--> ASTToBytecodeVisitor::visit(FunctionNode&)
--> 处理公开函数参数
--> BytecodeGenerator::emitUnlock / emitUnlockName
--> ASTToBytecodeVisitor::visit(BlockNode&)
--> 逐条 visit 语句
--> visit(ReturnNode&) 生成 OP_RETURN
--> BytecodeFinalizePass 补齐 OP_INVALIDOPCODE
--> ExportResultsPass 写入 lock.hex / lock.asm / abi / unlock
-```
-
-### 私有函数或库函数调用链
-
-```text
-CallNode
--> ASTToBytecodeVisitor::visit(CallNode&)
--> ASTToBytecodeVisitor::processGenericFunctionCall
--> 查找 m_privateFunctions
--> ASTToBytecodeVisitor::processArgsToTop
--> ASTToBytecodeVisitor::privateFunctionResolution
--> 参数名绑定到实参
--> 内联执行私有函数 / 库函数 body
--> 小写 return 保留返回值在栈上
--> 调用点继续生成后续指令
-```
-
-### 调试模式调用链
-
-```text
-用户命令 --debug
--> main.cpp::main
--> main.cpp::startDebugger
--> DebuggerCore::compileSource
--> 同一套 Pass 流水线编译源码
--> 生成 bytecode 和 debug info
--> BVMSimulator
--> BreakpointManager
--> promptForFunctionParameters
--> CLIDebugger::run
--> 用户输入 step / run / break / stack 等命令
-```
-
-## 六、数据流
-
-### 1. 数据从哪里进入项目？
-
-主要入口：
-
-- 命令行参数：进入 `main.cpp::parseCommandLineArgs`。
-- `.ct` 源文件内容：进入 `main.cpp::main`，被读成 `std::string tbc_file`。
-- `user_preferences.json`：进入 `ConfigManager::initialize`。
-- 标准库文件：由 `ImportResolver::resolveWithMap` 根据 import 语句读取。
-
-### 2. 进入后被哪个模块接收？
-
-普通编译时，核心数据先被 `main.cpp` 接收，然后写入 `PassContext`：
-
-```text
-source_code
-source_file_path
-code_file_name
-allow_subscope_altstack
-enable_debug
-debug_output_file
-```
-
-后续每个 Pass 从 `PassContext` 读取自己需要的数据，再写入新的中间结果。
-
-### 3. 经过哪些转换、解析、校验或计算？
-
-完整数据转换如下：
-
-```text
-源码字符串
--> ImportResolver 展开 import
--> Lexer 生成 Token
--> Parser 生成 AST
--> CollectSymbolsVisitor 做符号检查
--> StaticInfoVisitor 生成 ABI / unlock / structs
--> PreAnalysisVisitor 做变量所有权和栈安全分析
--> ConstantFolder 做 AST 优化
--> ASTToBytecodeVisitor 生成字节码指令
--> BytecodePeepholePass 优化指令序列
--> BytecodeFinalizePass 对齐填充
--> ExportResultsPass 生成 JSON
-```
-
-### 4. 中间数据结构是什么？
-
-主要中间结构：
-
-- `std::string source_code`
-- `ExpandedSource`：import 展开后的源码和 SourceMap。
-- `std::vector<Token>`：词法分析结果。
-- `ContractNode`：AST 根节点。
-- `json abi`
-- `json unlock`
-- `json constructorParams`
-- `json structs`
-- `json all_functions`
-- `std::pair<std::vector<std::string>, std::unordered_map<std::string, std::string>>`：字节码和 unlock 映射。
-- `Scope` / `SymbolTable` / `OpStack`：代码生成期间的编译期栈状态。
-
-### 5. 最终数据输出到哪里？
-
-最终输出：
-
-- `<code_file_name>.json`：由 `ExportResultsPass::execute` 写入当前工作目录。
-
-调试相关输出：
-
-- 默认 `<code_file_name>.debug`。
-- 或者用户通过 `--debug-output` 指定的文件。
-- 调试模式下 `DebuggerCore::compileSource` 会创建临时 debug 文件并读回。
-
-### 6. 如果有错误，错误是如何处理和传递的？
-
-错误管理核心在：
-
-- `src/error/error_manager.h`
-- `src/error/error_manager.cpp`
-
-常见错误宏：
-
-- `LEXICAL_ERROR`
-- `SYNTAX_ERROR`
-- `SEMANTIC_ERROR`
-- `TYPE_ERROR`
-- `INTERNAL_ERROR`
-
-传递方式：
-
-1. Lexer / Parser / Visitor / Pass 发现问题。
-2. 调用 `ErrorManager` 或错误宏。
-3. `ErrorManager` 记录错误，并结合 SourceMap 输出文件、行号、列号、上下文。
-4. `main.cpp` 在 Pass 运行后检查 `ErrorManager::hasErrors()`。
-5. 如果有错误，返回 `1`。
-
-有些严重错误会抛异常，`main.cpp` 用 `try/catch` 捕获：
-
-```text
-pm.run(pipelineData)
--> catch std::exception
--> ErrorManager::printAllErrors
--> return 1
-```
-
-## 七、结合一个具体例子讲
-
-这里用一个小合约来走完整流程。示例文件来自：
-
-- `test/debugger_regression/debug_line_mapping_basic.ct`
-
-合约内容大意是：
-
-```text
+```python
 Contract DebugLineMappingBasic:
     def test_line_mapping(a: int, b: int, c: int):
         first: int = a + b
@@ -1666,485 +34,333 @@ Contract DebugLineMappingBasic:
         Return(third)
 ```
 
-### 1. 输入是什么？
-
-命令：
+从仓库根目录设置变量，再进入临时目录。后续命令沿用这个终端。这样编译生成的 JSON、调试信息和日志都写到独立目录，还可以单独测试工作目录中的 `user_preferences.json`。
 
 ```bash
-./build/bin/utxo_Interpreter test/debugger_regression/debug_line_mapping_basic.ct
+repo="$PWD"
+cli="$repo/build/bin/utxo_Interpreter"
+src="$repo/test/debugger_regression/debug_line_mapping_basic.ct"
+export APC_STDLIB_PATH="$repo/stdlib"
+work=$(mktemp -d)
+cd "$work"
+
+"$cli" -l warning compile "$src" -d --debug-output mapping.debug
+"$cli" run "$src" test_line_mapping 2 3 4 --stack-trace-output stack_trace.json
+"$cli" ast "$src" test_line_mapping 2 3 4
 ```
 
-核心输入：
+三个命令分别回答三个问题。
 
-- 文件路径：`test/debugger_regression/debug_line_mapping_basic.ct`
-- 源码字符串：整个合约文本。
+| 入口 | 查看位置 | 本例结果 |
+| --- | --- | --- |
+| `compile` | `debug_line_mapping_basic.json`、`mapping.debug` | 公开函数、解锁参数模板、锁定脚本和源码位置 |
+| `run` | 终端的主栈、副栈及 `stack_trace.json` | 执行 6 条指令，主栈只剩 `0x0a`，副栈为空 |
+| `ast` | 终端的 `Return values` | 返回一个整数 `10`，即 `(2 + 3) + 4 + 1` |
 
-### 2. 第一个接收它的文件 / 函数是谁？
+三个入口各自读取源码。`run` 在内存中重新编译，`ast` 直接遍历语法树，因此可以独立运行。调整 `compile` 的 JSON 导出格式不会改变 `run` 使用的指令格式。
 
-第一个接收者：
+## 二、从命令行跟踪分发
 
-- `main.cpp::main`
-
-它会：
-
-1. 调用 `parseCommandLineArgs` 解析文件路径。
-2. 读取源码到 `tbc_file`。
-3. 写入 `PassContext` 的 `source_code`。
-4. 启动 Pass 流水线。
-
-### 3. 它经过了哪些函数？
-
-真实顺序可以简化为：
+先读 [main.cpp](../main.cpp) 中的 `parseCommandLineArgs` 和 `main`。前者选择子命令、收集位置参数、检查互斥选项与文件扩展名。后者初始化日志和 `ConfigManager`，再按入口分发。`-l` 可显式指定日志级别。默认值由 `NDEBUG` 决定，定义它时为 `warning`，否则为 `debug`。
 
 ```text
-main.cpp::main
--> LexerPass::execute
--> ImportResolver::resolveWithMap
--> Lexer::tokenize
--> ParserPass::execute
--> Parser::parseContract
--> Parser::parseFunction
--> Parser::parseStatement
--> Parser::parseExpression
--> ASTToBytecodePass::execute
--> ASTToBytecodeConverter::convert
--> CollectSymbolsVisitor::checkUniqueness
--> StaticInfoVisitor::visit
--> PreAnalysisVisitor::analyze
--> ConstantFolder::fold
--> ASTToBytecodeVisitor::visit(FunctionNode&)
--> ASTToBytecodeVisitor::visit(VarDeclNode&)
--> ASTToBytecodeVisitor::visit(OpNode&)
--> ASTToBytecodeVisitor::visit(ReturnNode&)
--> BytecodePeepholePass::execute
--> BytecodeFinalizePass::execute
--> ExportResultsPass::execute
+main
+├─ test runtime / test ast → 运行内部自测
+├─ shell                   → runReplShell
+├─ compiler-repl           → ReplFrontend::run
+└─ readSourceFile
+   ├─ compile              → runBytecodePipeline → ExportResultsPass
+   ├─ ast                  → compileFrontendToAst → ASTInterpreter::run
+   ├─ run                  → BytecodeRunner::runSource
+   ├─ debug                → startDebugger
+   └─ debug-server         → runLiveDebugServer
 ```
 
-### 4. 每一步数据发生了什么变化？
+`readSourceFile` 检查路径、文件类型和大小，再按二进制模式读取源码。**零字节文件会提前返回退出码 0，跳过编译。** 自动化检查应在新目录中同时验证退出码、预期 JSON 文件及关键字段，避免把旧文件误当作本次输出。
 
-第 1 步，源码进入 `main.cpp`：
+### 三个常用的编程接口
+
+| 接口 | 调用场景 | 返回内容 |
+| --- | --- | --- |
+| [apc_compiler::runBytecodePipeline](../src/compiler/bytecode_pipeline.cpp) | 命令行 `compile`，以及进程内编译驱动 | `PassContext`，默认启用导出 |
+| [apc::CompilerDriver::compileSource](../src/compiler/compiler_driver.cpp) | 调试器、字节码运行器、编译器 REPL | `CompilerResult`，包含指令、ABI、JSON 数据和可选调试信息，默认关闭文件导出 |
+| [apc_frontend::compileFrontendToAst](../src/compiler/frontend_pipeline.cpp) | `ast` 和 `shell` | `FrontendResult`，包含 AST、前端上下文和错误信息 |
+
+`run`、`debug` 和 `debug-server` 共用 [DebuggerCore::compileSource](../src/debugger/core/debugger_core.cpp)。它通过 `CompilerDriver` 开启内存调试信息，再将最终十六进制脚本解码为指令，校验 PC 与调试映射。带有未绑定占位符的模板可能成功导出，却无法通过这一阶段的纯十六进制校验。
+
+## 三、跟踪前端和编译流水线
+
+### 1. Pass 怎样串联
+
+[bytecode_pipeline.cpp](../src/compiler/bytecode_pipeline.cpp) 构建共享上下文，注册、启用 Pass。[PassManager::run](../src/pass/pass_manager.cpp) 实例化已启用的 Pass，按 `getDependencies()` 排序，依次调用 `initialize`、`execute`、`finalize`。依赖缺失或形成环路时，先查看 `resolveDependencies`。
+
+| 顺序 | 入口 | 数据变化 |
+| --- | --- | --- |
+| 1 | [LexerPass](../src/lexer_pass.h) | 展开导入，生成 Token 和源码行映射 |
+| 2 | [ParserPass](../src/parser_pass.h) | 根据 Token 构造 `ContractNode`，回填原文件位置 |
+| 3 | [ASTToBytecodePass](../src/ast_to_bytecode_pass.h) | 合并库，执行静态分析和代码生成，记录指令、ABI、占位符及可选调试信息 |
+| 4 | [BytecodePeepholePass](../src/bytecode_peephole_pass.h) | 改写局部指令和结构化分支，更新指令来源及调试映射 |
+| 5 | [BytecodeFinalizePass](../src/bytecode_finalize_pass.h) | 处理可执行区布局、填充和最终调试信息，或记下延迟对齐要求 |
+| 6 | [ExportResultsPass](../src/export_results_pass.h) | `exportResults` 开启时生成 JSON 文件 |
+
+[PassContext](../src/pass/pass_context.h) 用字符串和 C++ 类型共同定位共享对象。`get<T>` 找不到匹配项会抛异常，`tryGet<T>` 返回空指针。调试时优先查 [pass_context_keys.h](../src/pass/pass_context_keys.h) 中的常量，尤其注意兼容字段的拼写。
+
+| 键 | 本例内容或类型 |
+| --- | --- |
+| `kSourceFilePath`、`kSourceCode` | 源文件路径及完整源码 |
+| `kCodeFileName` | 去掉目录和扩展名的 `debug_line_mapping_basic` |
+| `kTokens`、`kSourceMap`、`kAst` | `std::vector<Token>`、`SourceMap`、`ContractNode` |
+| `kBytecode` | 字符串键实际为 `bytcode`，值为锁定指令序列与解锁模板表组成的 `BytecodeOutput` |
+| `kBytecodeArtifact` | `tbc::BytecodeArtifact`，包含带类型的指令、布局、解锁模板和构造参数模式 |
+| `kAbi`、`kUnlock`、`kAllFunctions` | 分别保存公开函数、解锁模板和完整函数列表 |
+| `kDebugInfo` | 开启调试信息生成时保存的 `DebugInfo` |
+
+### 2. 源码如何变成 AST
+
+[ImportResolver::resolveWithMap](../src/lexer/import_resolver.cpp) 递归展开 `import`，保留原文件内容和映射。`import "./utils.ct"` 按当前源文件所在目录解析。`import std.p2pkh` 将模块名转换成 `std/p2pkh.ct`，再在标准库根目录中查找。根目录的选择顺序如下。
+
+1. 环境变量 `APC_STDLIB_PATH`。
+2. 工作目录 `user_preferences.json` 中的 `paths.stdlib`。
+3. 可执行文件附近的安装、便携和开发目录，详见 `findStdlibRoot`。
+4. 编译时设置的 `APC_DEFAULT_STDLIB_PATH`。
+5. 当前工作目录下的 `stdlib`。
+
+这里先选定存在的根目录，再查找具体模块。高优先级目录存在但缺少模块时，先检查它的内容。库函数和合约之间的参数约定见[模板库系统](../project_doc/LIBRARY_TEMPLATE_SYSTEM.md)。
+
+[Lexer::tokenize](../src/lexer/lexer.cpp) 把关键字、标识符、字面量、运算符和缩进转换成 Token。[Parser::parseContract](../src/parser/parser.cpp) 先收集库块，再读取合约。沿着 `parseFunction`、`parseBlock`、`parseStatement`、`parseExpression` 进入示例的第一条加法。节点定义在 [ast.h](../src/ast/ast.h)。
 
 ```text
-"Contract DebugLineMappingBasic: ..."
+ContractNode(DebugLineMappingBasic)
+└─ FunctionNode(test_line_mapping, a:int, b:int, c:int)
+   └─ BlockNode
+      ├─ VarDeclNode(first:int,  OpNode(a + b))
+      ├─ VarDeclNode(second:int, OpNode(first + c))
+      ├─ VarDeclNode(third:int,  OpNode(second + 1))
+      └─ ReturnNode(third, isValueReturn=false)
 ```
 
-变成 `PassContext` 里的：
+`ParserPass` 调用 [applySourceMap](../src/ast/source_location_mapper.h) 将展开后的行号还原到源文件。若库内报错位置或断点行号不对，可从 [SourceMap](../src/source/source_map.h) 开始，依次查看映射、AST 节点位置和最终调试信息。
+
+### 3. 库、常量、所有权与代码生成
+
+字节码路径在 `ASTToBytecodePass` 中调用 [LibraryMerger::mergeIntoContract](../src/compiler/library_merger.cpp)。随后进入 [ASTToBytecodeConverter::convert](../src/compiler/ast_to_bytecode_converter.h)，按以下顺序处理合约。
+
+1. [GlobalConstantResolver](../src/compiler/global_constant_resolver.cpp) 校验并替换全局标量常量引用。合约的库成员已经合并，也可以读取这些常量。
+2. [CollectSymbolsVisitor](../src/compiler/collect_symbols_visitor.cpp) 检查名称冲突，收集结构体定义。[StaticInfoVisitor](../src/compiler/static_info_visitor.cpp) 生成公开 ABI、构造参数、结构体及函数元数据。
+3. [PreAnalysisVisitor](../src/compiler/pre_analysis_visitor.cpp) 检查变量使用、所有权消费、分支和循环约束。运行时值重复用于消耗型运算时，要在第一次消费前对需要保留的值使用 `.Clone()`。见[预分析指南](../project_doc/PRE_ANALYSIS_VISITOR_GUIDE.md)。
+4. [ConstantFolder](../src/compiler/constant_folder.cpp) 折叠可静态求值的表达式。本例的 `second` 依赖入参，因此 `second + 1` 保留到代码生成阶段。
+5. [ast_lifetime_planner.cpp](../src/compiler/ast_lifetime_planner.cpp) 和 [value_lifetime_analysis.cpp](../src/compiler/value_lifetime_analysis.cpp) 分析值的生命周期，提供清理建议。有实际清理时，转换器还会生成一份基准结果。只有解锁模板和符号项一致、可比较的编码字节数严格减少时，才采用该优化。
+6. [ASTToBytecodeVisitor](../src/compiler/ast_to_bytecode_visitor.cpp) 访问函数和语句，由 [BytecodeGenerator](../src/bytecode/bytecode_generator.cpp) 发出指令。公开函数的参数形成解锁模板，本例为 `<a><b><c>`。私有函数和库函数在调用点由 `privateFunctionResolution` 展开。
+
+`ast` 和 `shell` 使用的前端只注册前两个 Pass，再合并库和解析全局常量。它们不会继续执行上述字节码预分析、优化或导出。比较两条执行路径时，应同时确认能否编译，以及解释器是否支持其中用到的内置函数。
+
+### 4. 在代码生成器中追踪变量
+
+[Scope](../src/bytecode/scope.h) 管理当前作用域，[SymbolTable](../src/bytecode/symtab.h) 记录变量及其主栈、副栈和编译期固定值位置。普通赋值可以只改变名称与槽位的绑定。需要复制或搬动运行时值时，访问器可调用 [StackPermutationPlanner](../src/bytecode/stack_permutation_planner.cpp) 选择栈操作序列。
+
+| 想追踪的行为 | 建议设置断点的位置 |
+| --- | --- |
+| 参数如何进入栈、如何生成 `unlock` | `visit(FunctionNode&)`、`emitUnlock`、`emitUnlockName` |
+| 表达式和赋值如何影响栈位置 | `visit(OpNode&)`、`visit(VarDeclNode&)`、`visit(AssignNode&)` |
+| 运行时分支怎样汇合 | `materializeBranchSymbols` 整理分支赋值，`validateBranchMerge` 比较栈布局 |
+| 循环边界怎样求值 | [static_integer_evaluator.cpp](../src/compiler/static_integer_evaluator.cpp)、[range_plan.cpp](../src/compiler/range_plan.cpp)、`visit(ForNode&)` |
+| 返回结果是否保留 | `visit(ReturnNode&)` 区分小写 `return` 和生成 `OP_RETURN` 的大写 `Return` |
+
+默认会检查子作用域中的 `SetAlt` 和 `SetMain`。`--asa` 会放宽这项检查，排查时先确认各路径的栈布局。细节见[栈管理机制](../project_doc/STACK_MANAGEMENT_MECHANISM.md)。
+
+## 四、从指令到最终 JSON
+
+### 1. 对照运行轨迹理解优化
+
+打开第一节生成的 `stack_trace.json`。`steps` 中每一步都有 `pc`、`instruction`、`mainStack`、`altStack` 和 `effects`。`stackOrder` 是 `bottom-to-top`，数组最后一个元素在栈顶。以下是本例对应的完整执行过程。
+
+| PC | 源码行 | 指令 | 执行后的主栈 | 含义 |
+| ---: | ---: | --- | --- | --- |
+| 起点 | 7 | 参数入栈 | `[2, 3, 4]` | 按声明顺序放入 `a, b, c` |
+| 0 | 8 | `OP_ROT` | `[3, 4, 2]` | 把 `a` 转到栈顶 |
+| 1 | 8 | `OP_ROT` | `[4, 2, 3]` | 把 `b` 转到栈顶 |
+| 2 | 8 | `OP_ADD` | `[4, 5]` | `first = a + b` |
+| 3 | 9 | `OP_ADD` | `[9]` | `second = first + c` |
+| 4 | 10 | `OP_1ADD` | `[10]` | 访问器将 `second + 1` 生成为一条指令 |
+| 5 | 11 | `OP_RETURN` | `[10]` | 当前模拟器结束顶层执行 |
+
+PC 是指令序号。包含多字节 PUSH 时，PC 和字节偏移会不同。要追踪某个栈元素经过调换、复制和消费的过程，可以用 `elementId` 关联 `steps` 与 `lifecycle.elements`。
+
+### 2. 优化、布局与调试位置
+
+[bytecode_ir.h](../src/bytecode/bytecode_ir.h) 中的 `BytecodeInstruction` 带有标识、指令内容、脚本区域和来源记录。区域包括 `Executable`、`Padding` 和 `ImmutableSuffix`。这有助于区分可执行指令与尾部状态数据，即使两者恰好包含相同的字节。
+
+`BytecodePeepholePass` 执行局部改写，还可交给 [StructuredIfTailOptimizer](../src/bytecode/structured_if_tail_optimizer.cpp) 处理条件分支的公共尾部。指令合并或删除后，查看来源记录、PC 映射和变量可用范围是否同步更新。
+
+默认的 `legacy_v1` 路径在可执行区以 `OP_RETURN` 结束时进行 64 字节对齐。设包含该指令的可执行字节数为 `n`，填充长度为 `(64 - n % 64) % 64`。填充位于 `OP_RETURN` 与不可变后缀之间。已有对齐时无需补字节，差一个字节时补 `00`，其余情况写入长度前缀和相应数量的 `ff` 数据字节。没有末尾 `OP_RETURN` 时跳过这项填充。
+
+本例前六字节为 `7b7b93938b6a`，随后是 `39` 和 57 个 `ff`，总长度为 64 字节。`run` 显示的函数范围是 `[0, 6)`，调试映射只覆盖六条执行指令。反汇编中还能看到填充对应的第七项。
+
+### 3. 区分具体脚本与待绑定模板
+
+`ExportResultsPass` 默认在工作目录写入 `<源文件名去掉扩展名>.json`。除了 `lock`，还可查看 `metadata`、`structs`、`abi`、`unlock`、`constructorParams` 和 `functions`。空列表可能省略。对照示例时，`abi[0].name` 应为 `test_line_mapping`，`unlock.test_line_mapping` 应为 `<a><b><c>`。
+
+| 导出格式 | 具体脚本 | 含 `self` 占位符的脚本 |
+| --- | --- | --- |
+| `legacy_v1` | `lock.asm` 和 `lock.hex` | `lock.hex` 可能包含文本占位符。位于最终 `OP_RETURN` 前的占位符需要已知长度以计算布局 |
+| `canonical_v2` | `lock.format`、`lock.alignment`、空的 `lock.relocations`，以及物化后的 `asm` 和 `hex` | 输出 `lock.template` 和 `lock.relocations`，等待调用方按标签提供实际字节 |
+
+可以在独立的子目录复现第二种格式，保持第一节的默认配置和结果不变。
+
+```bash
+(
+  cd "$(mktemp -d "$work/canonical.XXXXXXXX")" || exit 1
+  printf '%s\n' '{"output":{"bytecode_format":"canonical_v2"}}' > user_preferences.json
+  "$cli" -l error compile "$src"
+  "$cli" -l error compile "$repo/test/interpreter/ast_builtin_self.ct"
+  cat debug_line_mapping_basic.json ast_builtin_self.json
+)
+```
+
+第二份 JSON 的重定位项包含 `label: self.pubKeyHash`，`expectedPayloadSize` 为 `null`。在该格式中，`BytecodeFinalizePass` 记录对齐要求，[BytecodeMaterializer](../src/bytecode/bytecode_materializer.cpp) 在编码实际值后计算填充。当前 64 字节对齐要求可执行区以 `OP_RETURN` 结束，缺少该边界会导致物化或模板校验失败。进程内的 `CompilerDriver` 固定使用 `legacy_v1`。
+
+## 五、比较两条执行路径
+
+### 1. 字节码运行器
+
+[BytecodeRunner::runSource](../src/interpreter/bytecode_runner.cpp) 取得调试编译结果后，创建 [BVMSimulator](../src/debugger/vm/bvm_simulator.cpp)，根据函数调试信息限定执行区间，解析栈参数，按需加载交易上下文，最后调用 `vm->run()`。状态、执行统计、主栈和副栈由 `printBytecodeRunResult` 输出。
+
+- [function_selection.cpp](../src/interpreter/function_selection.cpp) 负责选择入口。省略函数名时优先选第一个公开函数。要传位置参数，先写明函数名。
+- [parameter_schema.h](../src/interpreter/parameter_schema.h) 和 [stack_argument.cpp](../src/debugger/vm/stack_argument.cpp) 将参数描述和命令行输入转换为栈元素。缺少参数时运行器会警告并使用默认值，参数过多会报 `argument_error`。
+- `--txfile` 由 [transaction_data_loader.cpp](../src/debugger/vm/transaction_data_loader.cpp) 读取。若请求生成轨迹，[stack_trace.cpp](../src/debugger/vm/stack_trace.cpp) 记录执行步骤，写文件失败时检查 `trace_write_error`。
+
+多个公开函数可以按源码顺序形成连续执行区间，保留前一阶段留下的副栈值。命令行按阶段顺序给参数，运行器按阶段逆序压入各组参数，每组内部仍保持声明顺序。
+
+```bash
+"$cli" run "$repo/test/compiler_regression/public_function_alt_handoff_args.ct" \
+  stage_one,stage_two 7 5
+```
+
+[该合约](../test/compiler_regression/public_function_alt_handoff_args.ct) 的第一阶段把 `7` 送入副栈，第二阶段取回并加上 `5`，最终得到 `12`。对[依赖前置状态的另一份用例](../test/compiler_regression/public_function_alt_handoff.ct) 单独执行第二阶段，预期失败并返回 `phase_state_required`。
+
+```bash
+"$cli" run "$repo/test/compiler_regression/public_function_alt_handoff.ct" stage_two
+```
+
+### 2. AST 解释器和交易字段
+
+`main.cpp` 调用 [transaction_context.cpp](../src/interpreter/transaction_context.cpp) 读取交易文件，再追加命令行传入的 `--param`、`--self` 和 `--bvm` 字段。[runtime_argument.cpp](../src/interpreter/runtime_argument.cpp) 解析路径，构造函数所需的运行时参数。以下两次执行演示了字段覆盖。
+
+```bash
+txsrc="$repo/test/interpreter/ast_tx_context.ct"
+txfile="$repo/test/interpreter/ast_tx_context.json"
+"$cli" ast "$txsrc" main --txfile "$txfile"
+"$cli" ast "$txsrc" main --txfile "$txfile" --param 'pretx.Outputs[1].Value=0x07000000'
+"$cli" ast "$repo/test/interpreter/ast_nested_self.ct" main --self config.key=0x0102
+```
+
+[交易示例](../test/interpreter/ast_tx_context.ct) 先检查解锁输入和脚本长度，再把前一笔交易的输出值与解锁输入中的第三个字节相加。[示例数据](../test/interpreter/ast_tx_context.json) 给出 `42 + 3 = 45`，覆盖输出值后得到 `7 + 3 = 10`。第三条命令读取嵌套的 `self.config.key`，返回字节数 `2`。
+
+沿着 [ASTInterpreter::run](../src/interpreter/ast_interpreter.cpp) 查看 `callFunction`、`execBlock`、`execStmt` 与 `evalExpr`。[RuntimeContext](../src/interpreter/runtime_context.h) 登记合约成员和内置对象，[Environment](../src/interpreter/environment.h) 管理作用域，[RuntimeValue](../src/interpreter/runtime_value.h) 表示整数、字节串、数组和结构体等值。传入逗号分隔的函数名时，解释器依次调用各函数，位置参数只分配给首个函数。
+
+### 3. 结果不同先检查什么
+
+- **返回语句**。AST 的 `execReturn` 要求小写 `return` 后面是现有变量或变量列表。需要返回计算结果时可先赋值，再写 `return result`。大写 `Return` 在编译字节码时还会生成 `OP_RETURN`。
+- **内置函数**。编译侧查 [bytecode_operation_functions.h](../src/bytecode/bytecode_operation_functions.h) 和 [bytecode_builtin_function.h](../src/bytecode/bytecode_builtin_function.h)，解释侧查 [builtin_runtime.cpp](../src/interpreter/builtin_runtime.cpp) 和 `ASTInterpreter::evalCall`。参见[内置函数](BUILTIN_FUNCTION_DOC.md)和[内置对象](BUILTIN_OBJECT_DOC.md)。
+- **验签结果**。AST 的验签函数读取配置的测试结果。非交互式 `run` 在未配置验签回调时会在执行 `OP_CHECKSIG` 时拒绝默认通过。交互式模拟器的 `op_checksig` 在没有回调时默认成功。调试会话成功不能证明签名有效。
+
+## 六、调试同一份源码
+
+### 1. 调试文件与交互调试
+
+`compile -d` 默认写入 `<stem>.debug`。`--debug-output` 会指定路径并启用调试信息。打开第一节的 `mapping.debug`，核对以下几处。
+
+- `lineToPC["8"]` 对应 `[0, 1, 2]`，同一行可产生多条指令。
+- `pcToSource["3"]` 指向第 9 行。`functions` 中函数的 `startPC` 为 0，`endPC` 为 6。
+- `instructions` 中的 `origins` 保存来源，`scopes` 和 `variables` 记录作用域与变量可用区间。相关实现见 [debug_info.cpp](../src/debugger/info/debug_info.cpp)。
+
+```bash
+"$cli" debug "$src"
+```
+
+选择中文、函数编号 `1`，依次输入 `2`、`3`、`4`。在调试提示符下逐行输入以下命令。
 
 ```text
-source_code = 源码字符串
-source_file_path = test/debugger_regression/debug_line_mapping_basic.ct
-code_file_name = debug_line_mapping_basic
+break 9
+run
+stack
+next
+quit
 ```
 
-第 2 步，`LexerPass::execute`：
+断点在 PC 3 命中，此时第二次加法还未执行。`stack` 按栈顶到栈底显示 `0x05`、`0x04`，与 JSON 数组的顺序相反。`next` 后来到 PC 4。若要读实现，先看 `main.cpp` 中的 `startDebugger` 和 `promptForFunctionParameters`，再看 [CLIDebugger](../src/debugger/interface/cli_debugger.cpp)、[BreakpointManager](../src/debugger/breakpoint/breakpoint_manager.cpp) 和 [VariableInspector](../src/debugger/inspector/variable_inspector.cpp)。
 
-源码被展开 import。这个例子没有 import，所以展开后基本不变。
+### 2. JSONL 调试服务
 
-然后 `Lexer::tokenize` 生成类似这样的 Token：
+[runLiveDebugServer](../src/debugger/protocol/live_debug_server.cpp) 通过标准输入和标准输出交换逐行 JSON。下面的会话先获取快照，再单步执行并断开。
 
-```text
-TOKEN_CONTRACT
-TOKEN_IDENTIFIER(DebugLineMappingBasic)
-TOKEN_COLON
-TOKEN_NEWLINE
-TOKEN_INDENT
-TOKEN_DEF
-TOKEN_IDENTIFIER(test_line_mapping)
-...
-TOKEN_RETURN
-...
-TOKEN_EOF
+```bash
+"$cli" debug-server "$src" test_line_mapping 2 3 4 <<'JSONL'
+{"seq":1,"command":"initialize"}
+{"seq":2,"command":"snapshot"}
+{"seq":3,"command":"next"}
+{"seq":4,"command":"disconnect"}
+JSONL
 ```
 
-第 3 步，`ParserPass::execute`：
+成功初始化时，服务先发出 `ready` 事件。响应中的 `request_seq` 对应请求的 `seq`，事件单独发送。本例中 `next` 后出现 `stopped`，断开后出现 `terminated`。接入客户端时区分响应和事件，尤其是 `continue` 触发的异步执行。协议实现还处理 `setBreakpoints`、`pause`、`stackTrace`、`variables` 和 `evaluate` 等请求。
 
-Token 变成 AST：
+## 七、两个 REPL 怎样维护会话
 
-```text
-ContractNode(name = DebugLineMappingBasic)
-  FunctionNode(name = test_line_mapping)
-    params = a:int, b:int, c:int
-    BlockNode
-      VarDeclNode(first:int, expr = a + b)
-      VarDeclNode(second:int, expr = first + c)
-      VarDeclNode(third:int, expr = second + 1)
-      ReturnNode(expr = third, isValueReturn = false)
+### 1. `shell` 维护 AST 执行环境
+
+```bash
+"$cli" shell "$repo/test/repl/repl_load.ct" <<'INPUT'
+double(6)
+%who
+exit
+INPUT
 ```
 
-第 4 步，`StaticInfoVisitor`：
+[repl_shell.cpp](../src/repl/repl_shell.cpp) 处理命令和多行输入。[apc_repl::ReplSession](../src/repl/repl_session.cpp) 将定义和语句包装为能被前端解析的源码。定义合并进会话合约，语句交给 `ASTInterpreter::executeReplBlock`。本例加载已有的 `double`，输出 `12`，`%who` 列出该函数。
 
-因为 `test_line_mapping` 是公开函数，所以生成 ABI：
+### 2. `compiler-repl` 编译输入单元
 
-```json
-[
-  {
-    "type": "function",
-    "name": "test_line_mapping",
-    "index": 0,
-    "params": [
-      {"name": "a", "type": "int"},
-      {"name": "b", "type": "int"},
-      {"name": "c", "type": "int"}
-    ]
-  }
-]
+```bash
+"$cli" compiler-repl <<'INPUT'
+1 + 2
+%bytecode
+%who
+exit
+INPUT
 ```
 
-并生成 unlock 模板：
+[ReplFrontend](../src/compiler_repl/repl_frontend.cpp) 把输入交给 [CellCompiler::executeCell](../src/compiler_repl/cell_compiler.cpp)。对于语句或表达式，先编译已有会话，再编译含新输入的合约，比较两者来定位待执行的指令范围。语句可更新会话双栈，表达式结果记入输出历史。本例得到 `3`，`%bytecode` 会显示 `OP_3`、`OP_RETURN` 和填充。
 
-```text
-<a><b><c>
+[MagicCommands](../src/compiler_repl/magic_commands.cpp) 实现 `%compile`、`%bytecode`、`%debug` 等命令。两个 REPL 的 `%run` 作用不同。`shell` 将文件中的合约加载到会话，`compiler-repl` 则编译并执行文件。
+
+## 八、沿错误路径选择回归测试
+
+先复现一次所有权错误。下列命令预期以非零状态退出。
+
+```bash
+"$cli" -l error compile "$repo/test/compiler_regression/ownership/copy_from_consumed.ct"
 ```
 
-第 5 步，`PreAnalysisVisitor`：
+第 3 行 `Sha256(source)` 消耗了 `source`，第 4 行再次读取时触发 `has been consumed`。从 [PreAnalysisVisitor](../src/compiler/pre_analysis_visitor.cpp) 跟踪变量状态，再看 [ErrorManager](../src/error/error_manager.cpp) 怎样结合源码上下文展示诊断。需要保留 `source` 时，首次调用应使用 `Sha256(source.Clone())`。类似例子见[语法示例](GRAMMAR_EXAMPLES.md)。
 
-它检查：
+回到仓库根目录，可按问题运行对应的测试组。以下采用开头启用了测试与调试器的构建。
 
-- `a`、`b`、`c` 是函数参数。
-- `first` 来自 `a + b`。
-- `second` 来自 `first + c`。
-- `third` 来自 `second + 1`。
-- `Return(third)` 消费或输出最终结果。
-
-这个例子没有 `.Clone()`、`SetAlt`、复杂结构体或 Range 循环，所以静态分析比较直接。
-
-第 6 步，`ConstantFolder`：
-
-`second + 1` 中的 `1` 是常量，但 `second` 不是常量，所以不能把整条表达式折叠成字面量。
-
-不过后续代码生成会把 `x + 1` 优化成 `OP_1ADD`。
-
-第 7 步，`ASTToBytecodeVisitor`：
-
-公开函数参数先进入编译期栈模型：
-
-```text
-a
-b
-c
+```bash
+cd "$repo"
+./build/bin/utxo_Interpreter test runtime
+./build/bin/utxo_Interpreter test ast
+ctest --test-dir build -N
+ctest --test-dir build --output-on-failure -R 'debug-info|debugger|ast-bytecode'
 ```
 
-处理：
-
-```text
-first = a + b
-```
-
-会根据当前栈位置移动 `a`、`b` 到合适位置，然后发出 `OP_ADD`。
-
-处理：
-
-```text
-second = first + c
-```
-
-继续发出加法相关指令。
-
-处理：
-
-```text
-third = second + 1
-```
-
-会利用 `x + 1` 优化，生成 `OP_1ADD`。
-
-处理：
-
-```text
-Return(third)
-```
-
-会把 `third` 放到栈顶并发出 `OP_RETURN`。
-
-第 8 步，优化和 finalize：
-
-`BytecodePeepholePass` 做局部消除和合并。
-
-`BytecodeFinalizePass` 在最后一个 `OP_RETURN` 后面填充 `OP_INVALIDOPCODE`，使脚本长度按 64 字节对齐。
-
-### 5. 最后输出了什么？
-
-实际编译这个例子时，输出 JSON 中核心字段类似：
-
-```json
-{
-  "abi": [
-    {
-      "index": 0,
-      "name": "test_line_mapping",
-      "params": [
-        {"name": "a", "type": "int"},
-        {"name": "b", "type": "int"},
-        {"name": "c", "type": "int"}
-      ],
-      "type": "function"
-    }
-  ],
-  "unlock": {
-    "test_line_mapping": "<a><b><c>"
-  },
-  "lock": {
-    "asm": "OP_ROT OP_ROT OP_ADD OP_ADD OP_1ADD OP_RETURN ...",
-    "hex": "7b7b93938b6a..."
-  }
-}
-```
-
-这里：
-
-- `OP_ROT OP_ROT`：调整栈上参数位置。
-- `OP_ADD OP_ADD`：执行两次加法。
-- `OP_1ADD`：执行 `+ 1` 优化。
-- `OP_RETURN`：大写 `Return(...)` 生成的脚本返回。
-- 后续 `OP_INVALIDOPCODE`：finalize 阶段填充。
-
-## 八、最适合新人先看的代码
-
-### 第一批应该看的 3-5 个文件
-
-#### 1. main.cpp
-
-重点看：
-
-- `parseCommandLineArgs`
-- `main`
-- `startDebugger`
-
-带着问题看：
-
-- 用户命令是如何变成编译器内部配置的？
-- `PassContext` 里放了哪些 key？
-- 普通编译和调试模式在哪里分叉？
-
-#### 2. src/pass/pass_manager.cpp 和 src/pass/pass_context.h
-
-重点看：
-
-- `PassManager::run`
-- `PassManager::resolveDependencies`
-- `PassContext::set`
-- `PassContext::get`
-
-带着问题看：
-
-- 编译阶段如何排序？
-- 一个 Pass 的输出如何成为下一个 Pass 的输入？
-- 为什么这个项目适合用流水线模型？
-
-#### 3. src/lexer_pass.h 和 src/parser_pass.h
-
-重点看：
-
-- `LexerPass::execute`
-- `ParserPass::execute`
-
-带着问题看：
-
-- 源码进入编译器后第一步发生了什么？
-- import 是在什么时候展开的？
-- Token 是在哪里变成 AST 的？
-
-#### 4. src/compiler/ast_to_bytecode_converter.h
-
-重点看：
-
-- `ASTToBytecodeConverter::convert`
-
-带着问题看：
-
-- AST 到字节码前要经过哪些检查？
-- 静态信息、所有权分析、常量折叠、代码生成的顺序是什么？
-
-#### 5. src/compiler/ast_to_bytecode_visitor.cpp
-
-重点看：
-
-- `visit(FunctionNode&)`
-- `visit(VarDeclNode&)`
-- `visit(OpNode&)`
-- `visit(CallNode&)`
-- `processGenericFunctionCall`
-- `visit(ReturnNode&)`
-
-带着问题看：
-
-- 一个函数参数如何进入栈模型？
-- 一个表达式如何变成 opcode？
-- 内置函数如何被映射到底层 opcode？
-- 大写 `Return` 和小写 `return` 的差别是什么？
-
-### 可以暂时跳过的文件
-
-新人第一遍可以暂时跳过：
-
-- `src/debugger/`：除非你当前目标是调试器。
-- `scripts/`：除非你当前目标是发布或跨平台构建。
-- `docker/`：除非你要搭建统一构建环境。
-- `slides/`、`thesis/`、`project_doc/`：里面可能有背景和设计材料，但第一遍读运行流程可以先不看。
-- 大量 `.ct` 示例：第一遍选 1-2 个典型例子即可，例如 `wallet.ct` 和 `test/debugger_regression/debug_line_mapping_basic.ct`。
-
-## 九、总结项目运行逻辑
-
-### 1. 这个项目像一个什么样的流程？
-
-它像一条编译流水线。
-
-输入端是一份 `.ct` 合约源码，中间经过多个工位：
-
-```text
-展开 import
--> 切词
--> 解析语法树
--> 检查符号和所有权
--> 收集 ABI
--> 生成脚本指令
--> 优化脚本
--> 对齐填充
--> 导出 JSON
-```
-
-最后输出端是一份可以被链上虚拟机或相关工具消费的合约 JSON。
-
-### 2. 它最核心的 3 个模块是什么？
-
-第一，Pass 流水线：
-
-- `main.cpp`
-- `src/pass/pass_manager.cpp`
-- `src/pass/pass_context.h`
-
-它决定项目怎么运行起来。
-
-第二，语法前端：
-
-- `src/lexer/`
-- `src/parser/`
-- `src/ast/`
-
-它决定 `.ct` 源码如何变成 AST。
-
-第三，编译后端：
-
-- `src/compiler/`
-- `src/bytecode/`
-
-它决定 AST 如何变成 BVM / Bitcoin Script 字节码。
-
-### 3. 它的运行顺序可以简化成哪几步？
-
-可以简化成 7 步：
-
-```text
-1. main.cpp 读取命令行和源文件
-2. LexerPass 展开 import 并生成 Token
-3. ParserPass 把 Token 解析成 AST
-4. ASTToBytecodePass 做静态检查、ABI 收集和字节码生成
-5. BytecodePeepholePass 优化字节码
-6. BytecodeFinalizePass 做 OP_RETURN 后的填充和对齐
-7. ExportResultsPass 写出 JSON
-```
-
-### 4. 如果我要修改功能，应该从哪里入手？
-
-如果要改命令行参数：
-
-- 从 `main.cpp::parseCommandLineArgs` 入手。
-
-如果要改语言语法：
-
-- 从 `doc/GRAMMAR_SPECIFICATION.md` 和 `src/parser/parser.cpp` 入手。
-- 如果新增 Token，还要改 `src/include/token_type.h` 和 `src/lexer/lexer.cpp`。
-
-如果要改语义检查：
-
-- 从 `src/compiler/pre_analysis_visitor.cpp` 入手。
-
-如果要新增内置函数：
-
-- 从 `src/bytecode/bytecode_operation_functions.h` 或 `src/bytecode/bytecode_builtin_function.h` 入手。
-- 同时检查 `src/compiler/pre_analysis_visitor.cpp` 是否需要更新消费规则。
-- 再检查 `src/compiler/ast_to_bytecode_visitor.cpp::processGenericFunctionCall`。
-
-如果要改最终 JSON 输出：
-
-- 从 `src/export_results_pass.h::ExportResultsPass::execute` 入手。
-- metadata 则看 `src/config/config_manager.cpp::ConfigManager::generateMetadata`。
-
-如果要改字节码生成逻辑：
-
-- 从 `src/compiler/ast_to_bytecode_visitor.cpp` 入手。
-- 同时看 `src/bytecode/scope.cpp`、`src/bytecode/symtab.cpp` 和 `src/bytecode/bytecode_generator.cpp`。
-
-### 5. 如果我要排查 bug，应该从哪里开始？
-
-先看 bug 出现在哪个阶段：
-
-```text
-启动参数错误
--> main.cpp::parseCommandLineArgs
-
-找不到 import / 标准库
--> src/lexer/import_resolver.cpp::ImportResolver::resolveWithMap
-
-词法错误
--> src/lexer/lexer.cpp::Lexer::scanToken
-
-语法错误
--> src/parser/parser.cpp::Parser::parseContract / parseStatement / parseExpression
-
-变量被消费、Clone、Move、SetAlt 相关错误
--> src/compiler/pre_analysis_visitor.cpp
-
-ABI / unlock 不对
--> src/compiler/static_info_visitor.h::StaticInfoVisitor
-
-生成 opcode 不对
--> src/compiler/ast_to_bytecode_visitor.cpp
--> src/bytecode/bytecode_operation_functions.h
--> src/bytecode/bytecode_builtin_function.h
-
-输出 JSON 不对
--> src/export_results_pass.h::ExportResultsPass::execute
-
-调试器行为不对
--> src/debugger/core/debugger_core.cpp::DebuggerCore::compileSource
--> src/debugger/interface/cli_debugger.h
--> src/debugger/vm/bvm_simulator.*
-```
-
-一个很实用的排查顺序是：
-
-```text
-1. 先用最小 .ct 文件复现问题
-2. 看错误信息是 lexical / syntax / semantic / type 里的哪一种
-3. 对照 Pass 顺序定位阶段
-4. 如果是生成结果不对，打开输出 JSON 看 abi、unlock、lock.asm、lock.hex 哪个先异常
-5. 再回到对应 Visitor 或 Pass
-```
-
-## 附：一个最小心智模型
-
-读这个项目时可以一直记住这句话：
-
-```text
-main.cpp 不直接编译合约，它只是把源码放进 PassContext；
-真正的编译由 PassManager 串起各个 Pass；
-真正的业务核心在 ASTToBytecodeConverter 和 ASTToBytecodeVisitor；
-最终结果由 ExportResultsPass 写成 JSON。
-```
-
-如果只看一条主线，请按这个顺序打开：
-
-```text
-main.cpp
--> src/pass/pass_manager.cpp
--> src/lexer_pass.h
--> src/parser_pass.h
--> src/ast_to_bytecode_pass.h
--> src/compiler/ast_to_bytecode_converter.h
--> src/compiler/pre_analysis_visitor.cpp
--> src/compiler/ast_to_bytecode_visitor.cpp
--> src/bytecode/bytecode_generator.cpp
--> src/export_results_pass.h
-```
+| 现象 | 优先查阅 | CTest 名称或匹配片段 |
+| --- | --- | --- |
+| 字段类型或索引位置错误 | `Parser::parseStructFieldType`、`parsePostfixExpression` | `parser-compound-type`、`parser-index-location` |
+| 常量、范围或分支分析异常 | `GlobalConstantResolver`、`RangePlan`、分支合并 | `global-constant-regression`、`range-noelse-regression`、`if-lowering-state` |
+| 变量被重复消费或副栈状态错误 | `PreAnalysisVisitor`、`Scope`、`SymbolTable` | `ownership`、`stack-safety-regression`、`symbol-table-state` |
+| 脚本大小、模板或对齐变化 | 指令改写、布局、物化及导出 | `bytecode-peephole-pass`、`bytecode-finalize-pass`、`bytecode-materializer`、`export-results-pass` |
+| 调试行号漂移、变量不可见 | `SourceMap`、`DebugInfo`、断点和检查器 | `debug-info`、`debugger-regression` |
+| AST、字节码或会话结果不同 | 运行时参数、函数选择、内置函数与栈轨迹 | `ast-regression`、`ast-bytecode-differential`、`repl-smoke` |
+
+语言规则可对照[语法规范](GRAMMAR_SPECIFICATION.md)。希望继续研究赋值、内联、栈布局的设计取舍时，可从[设计理念](../project_doc/DESIGN_PHILOSOPHY.md)进入。

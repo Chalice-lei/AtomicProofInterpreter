@@ -1,272 +1,51 @@
-# AtomicProofCompiler 解释器改造计划
+# AtomicProof Interpreter 改造计划与实施现状
 
-生成日期: 2026-05-22
+这份方案初稿写于 2026-05-22。第 1 节记录目前可用的入口和实现。第 2 至 10 节保留原方案中的设计取舍、示意接口和阶段划分，便于追溯决策。提案中的类名和目录可能与最终实现有差异。查找现有代码时请从[代码结构索引](COMPILER_CODE_STRUCTURE.md)和[项目走读](../doc/PROJECT_CODE_WALKTHROUGH_ZH.md)开始。
 
-本文档基于当前项目源码分析，梳理现有编译器架构、核心模块、编译流程、AST/字节码/目标代码生成方式，并给出将项目改造为解释器的可执行实施路线。
+## 1. 当前实现
 
-## 1. 当前编译器工作流程梳理
-
-当前项目是一个 C++20 编写的 AtomicProof/TBC 合约编译器。整体流程不是传统的 AST -> IR -> Bytecode -> Machine Code 多层架构，而是:
+同一个 `.ct` 合约可以编译导出、直接执行字节码或由 AST 解释器求值。[main.cpp](../main.cpp) 按子命令选择执行路径。
 
 ```text
-.ct source
-  -> ImportResolver
-  -> Lexer
-  -> Parser
-  -> AST
-  -> CollectSymbolsVisitor
-  -> StaticInfoVisitor
-  -> PreAnalysisVisitor
-  -> ConstantFolder
-  -> ASTToBytecodeVisitor
-  -> BytecodeGenerator
-  -> BytecodePeepholePass
-  -> BytecodeFinalizePass
-  -> ExportResultsPass
-  -> <contract>.json
+compile  → runBytecodePipeline → ExportResultsPass → JSON
+run      → BytecodeRunner → DebuggerCore → CompilerDriver → 编译并交给 BVM 模拟器
+ast      → compileFrontendToAst → ASTInterpreter → 返回值和运行时诊断
 ```
 
-入口在 `main.cpp`。正常编译模式下，`main()` 读取 `.ct` 文件后创建 `PassContext`，注册并运行以下 Pass:
+### 1.1 前端和字节码生成
 
-```text
-LexerPass
-ParserPass
-ASTToBytecodePass
-BytecodePeepholePass
-BytecodeFinalizePass
-ExportResultsPass
+[LexerPass](../src/lexer_pass.h) 展开导入并生成词法单元和行号映射。[ParserPass](../src/parser_pass.h) 生成合约 AST，恢复原始文件位置。
+[库成员合并](../src/compiler/library_merger.cpp)与[全局常量解析](../src/compiler/global_constant_resolver.cpp)由两条管线共用。
+
+- [AST 前端](../src/compiler/frontend_pipeline.cpp)完成这两步后将树交给解释器。
+- [字节码管线](../src/compiler/bytecode_pipeline.cpp)还执行符号检查、静态信息收集、所有权预分析、常量折叠、生命周期规划、指令生成、窥孔优化与布局处理。普通编译会导出 JSON，运行和调试采用内存中的编译结果。
+
+### 1.2 各阶段落点
+
+| 原方案 | 当前实现和验证入口 |
+|---|---|
+| 阶段 0，前端共用 | `compileFrontendToAst`、`LibraryMerger` 及 `GlobalConstantResolver`，见[全局常量回归](../test/global_constants/README.md) |
+| 阶段 1，字节码执行 | [BytecodeRunner](../src/interpreter/bytecode_runner.cpp) 支持函数选择、参数、交易上下文和栈轨迹，依赖 `BUILD_DEBUGGER=ON` |
+| 阶段 2，运行时基础 | [RuntimeValue](../src/interpreter/runtime_value.h)、[RuntimeSlot](../src/interpreter/runtime_slot.h)、[Environment](../src/interpreter/environment.h)、[RuntimeContext](../src/interpreter/runtime_context.h) |
+| 阶段 3 至 5，AST 与复合值 | [ASTInterpreter](../src/interpreter/ast_interpreter.cpp)、[BuiltinRuntime](../src/interpreter/builtin_runtime.cpp)、[交易上下文](../src/interpreter/transaction_context.cpp)，覆盖范围见 [AST 回归](../test/interpreter/run_ast_regression.sh) |
+| 阶段 6，差分测试 | [run_ast_bytecode_differential.py](../test/differential/run_ast_bytecode_differential.py) 比较两条路径共同支持的用例 |
+| 阶段 7，IR 设想 | [bytecode_ir.h](../src/bytecode/bytecode_ir.h) 已提供带类型的字节码表示。后文独立的源语言 IR 解释器仍是设计设想 |
+
+### 1.3 验证两个入口
+
+在已启用调试器和测试的构建中，从项目根目录运行以下命令。
+
+```bash
+./build/bin/utxo_Interpreter test runtime
+./build/bin/utxo_Interpreter test ast
+./build/bin/utxo_Interpreter run test/interpreter/ast_minimal_return.ct main 5
+./build/bin/utxo_Interpreter ast test/interpreter/ast_minimal_return.ct main 5
+ctest --test-dir build --output-on-failure -R '^(ast-self-test|ast-regression|ast-bytecode-differential|repl-smoke)$'
 ```
 
-`PassManager::run()` 会根据每个 Pass 的 `getDependencies()` 做依赖排序后执行。`PassContext` 是强类型 key-value 容器，当前流水线主要传递 `source_code`、`source_file_path`、`tokens`、`ast`、`bytcode`、`abi`、`unlock`、`structs`、`all_functions` 等数据。
+示例连续两次加一，字节码执行后的栈顶和 AST 返回值均为 7。两条路径的内置函数覆盖范围、所有权检查和诊断阶段有差异。新用例应分别检查每条路径的输出与预期失败条件。
 
-### 1.1 前端
-
-相关文件:
-
-```text
-src/lexer/import_resolver.*
-src/lexer/lexer.*
-src/parser/parser.*
-src/ast/ast.*
-src/ast/ast_visitor.h
-src/lexer_pass.h
-src/parser_pass.h
-```
-
-`LexerPass` 先调用 `ImportResolver::resolve()` 内联 `import`。import 支持两种形式:
-
-```python
-import std.p2pkh
-import "./relative/path"
-```
-
-内联后再调用 `Lexer::tokenize()`。词法层支持 Python 风格缩进，通过 `TOKEN_INDENT` 和 `TOKEN_DEDENT` 表示块结构。
-
-`ParserPass` 调用 `Parser::parseContract()`，解析结果为 `std::shared_ptr<ContractNode>`。当前语法支持:
-
-- `Library` 块
-- `Contract` 块
-- `Struct` 定义
-- 普通函数
-- `__init__` 构造函数
-- 变量声明
-- 数组声明
-- 赋值
-- 解构赋值
-- `if/else`
-- `for target in Range(...)`
-- 大写 `Return`
-- 小写 `return`
-- 函数调用、方法调用、字段访问、索引访问、二元表达式
-
-AST 由 `src/ast/ast.h` 定义。核心节点包括:
-
-```text
-ContractNode
-LibraryNode
-FunctionNode
-ConstructorNode
-StructDefNode
-BlockNode
-IfNode
-ForNode
-AssignNode
-ExprStmtNode
-ReturnNode
-VarDeclNode
-ArrayDeclNode
-ArrayDefNode
-LiteralNode
-IdentifierNode
-CallNode
-MethodCallNode
-OpNode
-FieldAccessNode
-IndexAccessNode
-BraceExprNode
-DestructureAssignNode
-```
-
-### 1.2 中端分析
-
-相关文件:
-
-```text
-src/compiler/collect_symbols_visitor.*
-src/compiler/static_info_visitor.*
-src/compiler/pre_analysis_visitor.*
-src/compiler/constant_folder.*
-src/compiler/ast_to_bytecode_converter.h
-```
-
-`ASTToBytecodeConverter::convert()` 是当前中端和后端的总调度点。其顺序为:
-
-1. `CollectSymbolsVisitor::checkUniqueness(ast)`
-2. `StaticInfoVisitor::visit(ast)`
-3. `PreAnalysisVisitor::analyze(ast)`
-4. `ConstantFolder::fold(ast)`
-5. `ASTToBytecodeVisitor::visit(ast)`
-
-`CollectSymbolsVisitor` 负责函数名、结构体名、变量名与结构体名冲突等检查，并收集结构体定义。
-
-`StaticInfoVisitor` 负责生成 ABI、构造函数参数、结构体 JSON、全部函数信息。它区分 public 函数和 private/library 函数。库函数 `fromLibrary == true` 时不会进入 ABI，但会进入 `all_functions`，供调试器使用。
-
-`PreAnalysisVisitor` 是重要的语义检查模块。它维护变量来源和所有权状态:
-
-```cpp
-enum class DataSource {
-    CONTRACT_MEMBER,
-    CONSTANT_VALUE,
-    STACK_DATA,
-    BUILTIN_OBJECT
-};
-
-enum class VariableState {
-    DECLARED,
-    USED,
-    CONSUMED
-};
-```
-
-它会检查 move/consume 语义、数组元素所有权、字段所有权、`SetAlt/SetMain` 相关约束，以及 `Range(...)` for 循环。当前 for 循环只支持编译期可求值的 `Range(...)`，并会在 `ForNode` 中写入静态迭代列表。
-
-`ConstantFolder` 做常量折叠、常量传播、死变量删除、死分支删除、空循环删除。它会直接改写 AST。
-
-### 1.3 后端与字节码生成
-
-相关文件:
-
-```text
-src/compiler/ast_to_bytecode_visitor.*
-src/bytecode/bytecode_generator.*
-src/bytecode/scope.*
-src/bytecode/symtab.*
-src/util/op_stack.*
-src/bytecode/bytecode_opcodes.*
-src/bytecode/bytecode_operation_functions.h
-src/bytecode/bytecode_builtin_function.h
-src/bytecode/bytecode_builtin_struct.h
-```
-
-当前没有显式 IR。`ASTToBytecodeVisitor` 同时承担:
-
-- AST 遍历
-- 语义相关补充处理
-- 栈布局模拟
-- 变量位置管理
-- 内联私有函数
-- 结构体和数组展开
-- 内置函数映射
-- 目标字节码生成
-- 调试信息生成
-
-`ASTToBytecodePass` 在调用 converter 前还负责把 `ContractNode::libraries` 合并到 `ContractNode::members` 前面，并把库函数标记为 `fromLibrary`。这段逻辑目前藏在 bytecode pass 中，对解释器改造不友好，应抽成共享步骤。
-
-`ASTToBytecodeVisitor::visit(FunctionNode&)` 的关键行为:
-
-- 函数名以下划线开头或 `fromLibrary == true` 时，登记到 `m_privateFunctions`，不立即发码。
-- public 函数会清空 scope，展开参数，生成 unlock 模板。
-- 结构体参数会扁平展开为字段。
-- 数组参数会展开为元素或结构体字段。
-- 函数体直接生成 Bitcoin/TBC Script 字节码。
-
-`BytecodeGenerator` 维护两个指令缓冲:
-
-```text
-m_subInstruct
-m_instruct
-```
-
-`emit()` 输入可以是 opcode hex、`0x...` 或占位符。对于纯 hex，它会按 pushdata 边界切成指令:
-
-- `0x01` 到 `0x4b`: 直接 push
-- `OP_PUSHDATA1/2/4`: 长度前缀加数据
-- 其他字节: 单字节 opcode
-
-`Scope`、`SymbolTable`、`OpStack` 是编译期栈布局模型，不是运行时解释器环境。它们追踪:
-
-- 主栈位置
-- 副栈位置
-- fixed value
-- 数组元数据
-- 复合类型元数据
-- 作用域新增符号
-- keep 符号
-- 形参到实参绑定
-- 零成本重命名
-
-### 1.4 目标产物
-
-`ExportResultsPass` 输出 JSON，主要结构:
-
-```json
-{
-  "metadata": {},
-  "structs": [],
-  "abi": [],
-  "lock": {
-    "asm": "...",
-    "hex": "..."
-  },
-  "unlock": {},
-  "constructorParams": [],
-  "functions": []
-}
-```
-
-`lock.hex` 是最终锁定脚本字节码。`unlock` 是各 public 函数的参数占位符模板。`functions` 包含 public 和 private 函数信息，调试器使用它来选择函数和输入参数。
-
-### 1.5 现有字节码解释基础
-
-相关文件:
-
-```text
-src/debugger/core/debugger_core.*
-src/debugger/vm/bvm_simulator.*
-src/debugger/vm/stack_state.*
-src/debugger/interface/cli_debugger.*
-src/debugger/info/debug_info.*
-```
-
-`DebuggerCore::compileSource()` 会复用完整编译流水线，生成 hex bytecode，然后调用 `hexToInstructions()` 把 `lock.hex` 解码成 VM 指令。
-
-`BVMSimulator` 已经是一个目标字节码解释器，支持:
-
-- 主栈和副栈
-- 初始栈设置
-- 执行范围设置
-- PC
-- run/pause/resume/stepIn/stepOver/stepOut
-- 断点
-- 调试事件回调
-- 交易上下文
-- `OP_PUSH_META`
-- `OP_PARTIAL_HASH`
-- 哈希、签名、算术、比较、逻辑、栈操作、控制流
-
-因此，项目已经具备“字节码解释执行”的骨架，但它目前主要服务调试器，不是面向用户的解释器入口。
-
-## 2. 模块复用、替换和删除建议
+## 2. 原方案中的模块复用、替换和删除建议
 
 ### 2.1 可直接复用
 
@@ -635,7 +414,7 @@ public:
 
 - 当前已有 `BVMSimulator`。
 - 最贴近最终 `lock.hex` 行为。
-- 可以快速提供 `apc --run xxx.ct`。
+- 可使用 `./build/bin/utxo_Interpreter run xxx.ct main`。
 - 可作为 AST 解释器的 golden reference。
 
 缺点:
@@ -923,23 +702,14 @@ BVMSimulator::run()
 任务:
 
 1. 新增 `BytecodeRunner`。
-2. `main.cpp` 增加 CLI 参数:
-
-```text
---run
---run-bytecode
---function <name>
---arg <value>
---txfile <path>
-```
-
+2. `main.cpp` 解析 `run <file.ct> [function[,function2...]] [args...] [--txfile <path>]`。
 3. 支持从 ABI/functions 中选择 public 函数。
 4. 支持参数解析，复用 `main.cpp` 当前 debugger 的参数解析逻辑，但迁移到可复用模块。
 5. 输出最终 VM 状态、主栈、副栈、错误信息。
 
 验收:
 
-- `apc contract.ct --run-bytecode --function main --arg ...` 可执行。
+- `./build/bin/utxo_Interpreter run test/global_constants/runtime.ct main` 可执行。
 - 执行结果与调试器模式一致。
 
 ### 阶段 2: Runtime 基础设施
@@ -1004,7 +774,7 @@ BVMSimulator::run()
 
 验收:
 
-- `test/test_builtin_function_and_object` 中基础用例可解释。
+- `contracts/test_builtin_function_and_object` 中基础用例可解释。
 - `p2pkh` 类简单合约可解释。
 
 ### 阶段 5: 结构体、数组、复合类型
@@ -1024,9 +794,9 @@ BVMSimulator::run()
 
 验收:
 
-- `test/test_array_and_struct` 可解释。
-- `test/test_struct_array_field` 可解释。
-- `test/test_compound_type` 可解释。
+- `contracts/test_array_and_struct` 可解释。
+- `contracts/test_struct_array_field` 可解释。
+- `contracts/test_compound_type` 可解释。
 
 ### 阶段 6: AST 与 bytecode 差分测试
 
@@ -1213,8 +983,8 @@ AST interpreter 如果直接拿 ParserPass 的 AST，import 的库函数仍在 `
 
 ```bash
 cmake --build build
-./build/bin/utxo_Interpreter test/contract_file/counter.ct
-./build/bin/utxo_Interpreter test/beginner's_tutorial_on_compiler/p2pkh.ct
+./build/bin/utxo_Interpreter compile test/global_constants/basic.ct
+./build/bin/utxo_Interpreter compile "contracts/beginner's_tutorial_on_compiler/p2pkh.ct"
 ```
 
 检查:
@@ -1275,13 +1045,13 @@ PartialHash
 优先测试目录:
 
 ```text
-test/test_basic_statement/
-test/test_function/
-test/test_array_and_struct/
-test/test_struct_array_field/
-test/test_compound_type/
-test/test_loop/
-test/test_builtin_function_and_object/
+contracts/test_basic_statement/
+contracts/test_function/
+contracts/test_array_and_struct/
+contracts/test_struct_array_field/
+contracts/test_compound_type/
+contracts/test_loop/
+contracts/test_builtin_function_and_object/
 ```
 
 每个测试记录:
@@ -1339,7 +1109,7 @@ verify failure
 
 第一阶段验收:
 
-- `--run-bytecode` 可执行简单合约。
+- `run` 可执行简单合约。
 - 输出 VM 最终状态和栈内容。
 - 不影响现有编译输出。
 
@@ -1360,14 +1130,4 @@ verify failure
 
 ## 总结
 
-当前项目已经具备很强的前端、静态分析和目标字节码模拟基础。真正缺少的是“源语言运行时模型”。因此不建议直接把现有 `ASTToBytecodeVisitor` 改写成解释器，而应以并行架构演进:
-
-```text
-保留现有编译器
-产品化现有 BVMSimulator
-新增 AST runtime interpreter
-用差分测试对齐两者
-长期抽出 IR
-```
-
-这样能最快获得可运行能力，也能最大限度降低对现有编译器产物的破坏风险。
+原方案选择了保留编译导出、复用虚拟机、增设 AST 运行时并用差分测试对齐结果的路线。目前可分别通过 `compile`、`run` 和 `ast` 观察这三种行为。涉及语义变更时，还需核对两种 REPL 和调试器使用的入口。

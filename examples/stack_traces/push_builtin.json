@@ -15,7 +15,7 @@
           "column": 9,
           "endColumn": 9,
           "endLine": 3,
-          "file": "test/test_builtin_function_and_object/builtin_function/push_function_test.ct",
+          "file": "contracts/test_builtin_function_and_object/builtin_function/push_function_test.ct",
           "line": 3
         },
         "name": "test_push",
@@ -36,7 +36,7 @@
         2
       ]
     },
-    "sourceFile": "test/test_builtin_function_and_object/builtin_function/push_function_test.ct"
+    "sourceFile": "contracts/test_builtin_function_and_object/builtin_function/push_function_test.ct"
   },
   "format": "apc-stack-trace",
   "lifecycle": {
@@ -48,7 +48,7 @@
           {
             "opcode": "01",
             "pc": 0,
-            "sourceFile": "test/test_builtin_function_and_object/builtin_function/push_function_test.ct",
+            "sourceFile": "contracts/test_builtin_function_and_object/builtin_function/push_function_test.ct",
             "sourceLine": 5,
             "stack": "main",
             "step": 0,
@@ -68,7 +68,7 @@
           {
             "opcode": "05",
             "pc": 1,
-            "sourceFile": "test/test_builtin_function_and_object/builtin_function/push_function_test.ct",
+            "sourceFile": "contracts/test_builtin_function_and_object/builtin_function/push_function_test.ct",
             "sourceLine": 6,
             "stack": "main",
             "step": 1,
@@ -88,7 +88,7 @@
           {
             "opcode": "04",
             "pc": 2,
-            "sourceFile": "test/test_builtin_function_and_object/builtin_function/push_function_test.ct",
+            "sourceFile": "contracts/test_builtin_function_and_object/builtin_function/push_function_test.ct",
             "sourceLine": 7,
             "stack": "main",
             "step": 2,
@@ -108,7 +108,7 @@
           {
             "opcode": "OP_10",
             "pc": 3,
-            "sourceFile": "test/test_builtin_function_and_object/builtin_function/push_function_test.ct",
+            "sourceFile": "contracts/test_builtin_function_and_object/builtin_function/push_function_test.ct",
             "sourceLine": 11,
             "stack": "main",
             "step": 3,
@@ -126,7 +126,7 @@
     "matching": "synthetic: prefer same stack/index, same stack/value, then cross-stack/value"
   },
   "source": {
-    "file": "test/test_builtin_function_and_object/builtin_function/push_function_test.ct",
+    "file": "contracts/test_builtin_function_and_object/builtin_function/push_function_test.ct",
     "lines": [
       "# 测试Push函数的基本功能和各种场景",
       "Contract PushFunctionTest:",
@@ -222,10 +222,10 @@
         "column": 22,
         "endColumn": 22,
         "endLine": 5,
-        "file": "test/test_builtin_function_and_object/builtin_function/push_function_test.ct",
+        "file": "contracts/test_builtin_function_and_object/builtin_function/push_function_test.ct",
         "line": 5
       },
-      "sourceFile": "test/test_builtin_function_and_object/builtin_function/push_function_test.ct",
+      "sourceFile": "contracts/test_builtin_function_and_object/builtin_function/push_function_test.ct",
       "sourceLine": 5,
       "step": 0
     },
@@ -357,10 +357,10 @@
         "column": 23,
         "endColumn": 23,
         "endLine": 6,
-        "file": "test/test_builtin_function_and_object/builtin_function/push_function_test.ct",
+        "file": "contracts/test_builtin_function_and_object/builtin_function/push_function_test.ct",
         "line": 6
       },
-      "sourceFile": "test/test_builtin_function_and_object/builtin_function/push_function_test.ct",
+      "sourceFile": "contracts/test_builtin_function_and_object/builtin_function/push_function_test.ct",
       "sourceLine": 6,
       "step": 1
     },
@@ -537,10 +537,10 @@
         "column": 21,
         "endColumn": 21,
         "endLine": 7,
-        "file": "test/test_builtin_function_and_object/builtin_function/push_function_test.ct",
+        "file": "contracts/test_builtin_function_and_object/builtin_function/push_function_test.ct",
         "line": 7
       },
-      "sourceFile": "test/test_builtin_function_and_object/builtin_function/push_function_test.ct",
+      "sourceFile": "contracts/test_builtin_function_and_object/builtin_function/push_function_test.ct",
       "sourceLine": 7,
       "step": 2
     },
@@ -761,10 +761,10 @@
         "column": 21,
         "endColumn": 0,
         "endLine": 0,
-        "file": "test/test_builtin_function_and_object/builtin_function/push_function_test.ct",
+        "file": "contracts/test_builtin_function_and_object/builtin_function/push_function_test.ct",
         "line": 11
       },
-      "sourceFile": "test/test_builtin_function_and_object/builtin_function/push_function_test.ct",
+      "sourceFile": "contracts/test_builtin_function_and_object/builtin_function/push_function_test.ct",
       "sourceLine": 11,
       "step": 3
     }

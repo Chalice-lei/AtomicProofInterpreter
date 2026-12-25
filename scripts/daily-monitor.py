@@ -146,7 +146,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--sample-contract",
         type=pathlib.Path,
-        default=pathlib.Path("test/contract_file/counter.ct"),
+        default=pathlib.Path("contracts/contract_file/counter.ct"),
         help="Contract file used for a simple compile timing metric.",
     )
     parser.add_argument(
@@ -248,7 +248,7 @@ def classify_changed_files(files: list[str]) -> dict[str, list[str]]:
     contract_api_prefixes = (
         "stdlib/",
         "scrypt_rewrites/",
-        "test/contract_file/",
+        "contracts/contract_file/",
         "src/parser/",
         "src/lexer/",
         "src/compiler/",

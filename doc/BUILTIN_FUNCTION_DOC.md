@@ -1,6 +1,16 @@
 # 内置函数参考文档
 
-本文档详细描述了各类操作码函数和内置函数，包括函数功能、参数说明、返回值、异常场景及使用示例。涵盖加密、签名验证、算术运算、比较操作和栈操作（主栈与副栈）、数据克隆、切片、删除、推送等多个类别，旨在为开发人员提供清晰、准确的函数使用指南。
+本文介绍编译器支持的内置函数及其栈行为。没有 `Contract` 声明的示例是函数体片段，请按注释准备变量和初始栈。
+
+`ast` 直接求值，支持的函数见 [BuiltinRuntime](../src/interpreter/builtin_runtime.cpp) 和 [ASTInterpreter](../src/interpreter/ast_interpreter.cpp)。以下是选择执行入口时常见的差异。
+
+| 用途 | 字节码路径 | AST 路径 |
+|---|---|---|
+| RIPEMD-160 | `Rmd160` 或 `Ripemd160` | `Ripemd160` |
+| 小于等于、大于等于 | `LessOrEqual`、`GreaterOrEqual` | `LessThanOrEqual`、`GreaterThanOrEqual`。两条路径都可写 `<=`、`>=` |
+| 位移、最值和区间 | `Lshift`、`Rshift`、`Min`、`Max`、`Within` | 暂未提供这些函数 |
+| 其他内置调用 | `And`、`Or`、`Split`、`Pop` | 暂未提供这些函数 |
+| 数字与字节串转换 | 本地模拟器的两个转换指令按大端序处理 | 按小端脚本数处理，详见第十一节 |
 
 ## 一、加密函数
 
@@ -95,138 +105,57 @@
   ```  
 
 ### 6. PartialHash
-- **函数名（Function Name）**：PartialHash  
-- **描述（Short Description）**：对三个输入字节数组执行部分哈希组合计算。  
-- **参数（Parameters）**：  
-  - `part1`  
-    - 类型（Type）：BYTES  
-    - 是否可选（Optional/Required）：Required  
-    - 用途：哈希计算的第一部分数据 
-    - 默认值：无 
-  - `part2`  
-    - 类型（Type）：BYTES  
-    - 是否可选（Optional/Required）：Required  
-    - 用途：哈希计算的第二部分数据 
-    - 默认值：无 
-  - `part3`  
-    - 类型（Type）：BYTES  
-    - 是否可选（Optional/Required）：Required  
-    - 用途：哈希计算的第三部分数据  
-    - 默认值：无
-- **返回值（Returns）**：  
-  - 类型：BYTES  
-  - 含义：三个输入部分组合后的部分哈希结果  
-- **使用示例（Example）**：  
-  ```python
-  p1: hex = 0x1234
-  p2: hex = 0x5678
-  p3: hex = 0x9012
-  result = PartialHash(p1, p2, p3)
-  ```  
+
+`PartialHash(suffix, partHash, totalBytes)` 接收三个字节串，编译为 `OP_PARTIAL_HASH`，返回 32 字节摘要。`suffix` 是消息后缀，`totalBytes` 表示完整消息的字节数。`run` 按无符号小端序读取长度，最多取前 8 字节，`ast` 按脚本数解码。
+
+- `partHash` 为空时，长度必须等于后缀长度。此时返回 `SHA256(suffix)`。
+- `partHash` 为 32 字节时，总长度不能小于后缀长度。两条执行路径都将总长度减去后缀长度，得到前缀长度。将前缀长度编码成 8 字节小端序，再计算 `SHA256(partHash || 前缀长度 || suffix)`。`||` 表示字节拼接。
+- 其他长度的 `partHash` 会触发运行错误。
+
+非空分支只模拟组合计算，不能用来验证从 SHA-256 中间状态续算的结果。
 
 ## 二、签名验证函数
 
 ### 1. CheckSig
-- **函数名（Function Name）**：CheckSig  
-- **描述（Short Description）**：验证签名与公钥是否匹配，返回布尔值结果。
-- **参数（Parameters）**：  
-  - `signature`  
-    - 类型（Type）：BYTES  
-    - 是否可选（Optional/Required）：Required  
-    - 用途：待验证的签名数据  
-    - 默认值：无
-  - `public_key`  
-    - 类型（Type）：BYTES  
-    - 是否可选（Optional/Required）：Required  
-    - 用途：用于验证签名的公钥 
-    - 默认值：无 
-- **返回值（Returns）**：  
-  - 类型：BOOLEAN  
-  - 含义：`1`表示签名有效，`0`表示签名无效  
-- **使用示例（Example）**：  
-  ```python
-  sig: hex = 0x1234       # 假设为签名字节数组
-  pub_key: hex = 0x5678   # 对应公钥
-  result = CheckSig(sig, pub_key)
-  ```  
+
+`CheckSig(signature, publicKey)` 依次消费签名和公钥两个字节串，返回布尔值。
+
+```python
+Contract SigProbe:
+    def main(sig: hex, key: hex):
+        Return(CheckSig(sig, key))
+```
+
+将示例保存为 `SigProbe.ct` 后，可用下列命令分别测试真假两个分支。示例字节串仅用于演示，结果由 `--bvm` 指定。
+
+```bash
+./build/bin/utxo_Interpreter ast SigProbe.ct main 0x1234 0x5678 --bvm checkSigResult=true
+./build/bin/utxo_Interpreter ast SigProbe.ct main 0x1234 0x5678 --bvm checkSigResult=false
+```
 
 ### 2. CheckSigVerify
-- **函数名（Function Name）**：CheckSigVerify  
-- **描述（Short Description）**：验证签名与公钥是否匹配，验证失败则终止执行。    
-- **参数（Parameters）**：  
-  - `signature`  
-    - 类型（Type）：BYTES  
-    - 是否可选（Optional/Required）：Required  
-    - 用途：待验证的签名数据 
-    - 默认值：无
-  - `public_key`  
-    - 类型（Type）：BYTES  
-    - 是否可选（Optional/Required）：Required  
-    - 用途：用于验证签名的公钥  
-    - 默认值：无
-- **返回值（Returns）**：无  
-- **使用示例（Example）**：  
-  ```python
-  # 验证有效签名（正常执行）
-  valid_sig: hex = 0x1234
-  pub_key: hex = 0x5678
-  CheckSigVerify(valid_sig, pub_key)  # 无输出，继续执行
 
-  # 验证无效签名（抛出异常并终止）
-  invalid_sig: hex = 0x9012
-  CheckSigVerify(invalid_sig, pub_key)  # 终止执行
-  ```  
+`CheckSigVerify(signature, publicKey)` 与 `CheckSig` 使用相同的参数。检查成功时不留下返回值，失败时终止执行。
 
 ### 3. MultiSig
-- **函数名（Function Name）**：MultiSig  
-- **描述（Short Description）**：验证多签名集合与公钥集合是否匹配（通常需满足"n个签名中至少m个有效"的逻辑），返回布尔值结果。    
-- **参数（Parameters）**：  
-  - `signatures`  
-    - 类型（Type）：BYTES（包含多个签名的序列化数据）  
-    - 是否可选（Optional/Required）：Required  
-    - 用途：待验证的多签名集合  
-    - 默认值：无
-  - `public_keys`  
-    - 类型（Type）：BYTES（包含多个公钥的序列化数据）  
-    - 是否可选（Optional/Required）：Required  
-    - 用途：用于验证的公钥集合  
-    - 默认值：无
-- **返回值（Returns）**：  
-  - 类型：BOOLEAN  
-  - 含义：`1`表示多签名验证通过，`0`表示不通过  
-- **使用示例（Example）**：  
-  ```python
-  sigs: hex = 0x1234567890      # 序列化的有效签名集合
-  pub_keys: hex = 0x0987654321  # 序列化的公钥集合
-  result = MultiSig(sigs, pub_keys)
-  ```  
+
+`MultiSig(signatures, publicKeys)` 接受两个字节串，返回布尔值。编译器直接生成 `OP_CHECKMULTISIG`，不会将两段序列化数据展开成多签所需的栈布局。
 
 ### 4. MultiSigVerify
-- **函数名（Function Name）**：MultiSigVerify  
-- **描述（Short Description）**：验证多签名集合与公钥集合是否匹配，验证失败则终止执行。  
-- **参数（Parameters）**：  
-  - `signatures`  
-    - 类型（Type）：BYTES（包含多个签名的序列化数据）  
-    - 是否可选（Optional/Required）：Required  
-    - 用途：待验证的多签名集合  
-    - 默认值：无
-  - `public_keys`  
-    - 类型（Type）：BYTES（包含多个公钥的序列化数据）  
-    - 是否可选（Optional/Required）：Required  
-    - 用途：用于验证的公钥集合  
-    - 默认值：无
-- **返回值（Returns）**：无     
-- **使用示例（Example）**：  
-  ```python
-  # 验证有效多签名（正常执行）
-  valid_sigs: hex = 0x1234567890
-  pub_keys: hex = 0x0987654321
-  MultiSigVerify(valid_sigs, pub_keys)  # 无输出，继续执行
 
-  # 验证无效多签名（抛出异常并终止）
-  invalid_sigs: hex = 0x6789012345
-  MultiSigVerify(invalid_sigs, pub_keys)  # 终止执行
-  ```  
+`MultiSigVerify(signatures, publicKeys)` 生成 `OP_CHECKMULTISIGVERIFY`，检查成功时没有返回值，失败时终止执行。
+
+### 各执行模式的验签行为
+
+| 模式 | 单签 | 多签 |
+|---|---|---|
+| `ast` | 按顺序查找 `checkSigResult`、`signatureValid` | 按顺序查找 `multiSigResult`、`signatureValid`、`checkSigResult` |
+| `run` | CLI 未设置验签回调，执行到验签指令时会报错 | 模拟器尚未实现，执行时报错 |
+| `debug` | 模拟器未设置回调时默认通过 | 模拟器尚未实现，执行时报错 |
+
+`ast` 找不到对应字段时会报错。这些字段只控制模拟结果，不属于 [BVM 交易元数据](BUILTIN_OBJECT_DOC.md)。调试成功也不能证明签名有效。
+
+通过 C++ 调用 [BytecodeRunner](../src/interpreter/bytecode_runner.h) 时可设置 `BytecodeRunOptions::checkSigCallback`。模拟器传入去掉末字节的签名、公钥和交易上下文中的 `inputsHash`（缺失时为空）。调用方需自行确定待验签的交易摘要。
 
 ## 三、单操作数算术运算函数
 
@@ -559,9 +488,9 @@
   EqualVerify(a, b)  # 无输出，继续执行
 
   # 不相等的情况（抛出异常并终止）
-  a: string = "hello"
-  b: string = "world"
-  EqualVerify(a, b)  # 终止执行
+  c: string = "hello"
+  d: string = "world"
+  EqualVerify(c, d)  # 终止执行
   ```  
 
 ## 七、数值比较函数
@@ -613,9 +542,9 @@
   NumEqualVerify(a, b)  # 无输出，继续执行
 
   # 不相等的情况（抛出异常并终止）
-  a: int = 5
-  b: int = 3
-  NumEqualVerify(a, b)  # 终止执行
+  c: int = 5
+  d: int = 3
+  NumEqualVerify(c, d)  # 终止执行
   ```  
 
 ### 3. NumNotEqual
@@ -791,34 +720,16 @@
 ## 九、范围检查函数
 
 ### 1. Within
-- **函数名（Function Name）**：Within  
-- **描述（Short Description）**：判断第一个整数是否在第二个整数（最小值）和第三个整数（最大值）之间（含边界）。   
-- **参数（Parameters）**：  
-  - `min_val`  
-    - 类型（Type）：INTEGER  
-    - 是否可选（Optional/Required）：Required  
-    - 用途：范围的最小值（包含）
-    - 默认值：无  
-  - `max_val`  
-    - 类型（Type）：INTEGER  
-    - 是否可选（Optional/Required）：Required  
-    - 用途：范围的最大值（包含） 
-    - 默认值：无 
-  - `num`  
-    - 类型（Type）：INTEGER  
-    - 是否可选（Optional/Required）：Required  
-    - 用途：待检查是否在范围内的整数 
-    - 默认值：无 
-- **返回值（Returns）**：  
-  - 类型：BOOLEAN  
-  - 含义：`num`在`[min_val, max_val）`范围内时返回`1`，否则返回`0`  
-- **使用示例（Example）**：  
-  ```python
-  a: int = 5
-  b: int = 3
-  c: int = 7
-  result = Within(a, b, c)    # 结果：1（3 ≤ 5 < 7）
-  ```  
+
+`Within(num, min_val, max_val)` 判断整数 `num` 是否落在左闭右开区间 `[min_val, max_val)`。三个参数都为必填整数。满足 `min_val <= num < max_val` 时返回真，否则返回假。请使用 `run` 验证，`ast` 尚未实现该函数。
+
+```ct
+Contract CheckRange:
+    def main(value: int):
+        Return(Within(value, 3, 7))
+```
+
+输入 `3` 或 `5` 得到真，输入 `2` 或 `7` 得到假。
 
 ## 十、数据操作函数
 
@@ -868,7 +779,7 @@
   # 正常分割
   str1: string = "helloworld"
   {part1, part2} = Split(str1, 5)
-  # 结果：part1: "hello"  part2: world"
+  # 结果：part1 为 "hello"，part2 为 "world"
 
   # 分割长度为0
   str2: string = "test"
@@ -877,13 +788,13 @@
 
   # 分割长度为原数组长度
   str3: string = "test"
-  {part1, part2} = Split("test", 4)
+  {part1, part2} = Split(str3, 4)
   # 结果：part1: "test"  part2: ""
   ```  
 
 ### 3. Size
 - **函数名（Function Name）**：Size  
-- **描述（Short Description）**：返回输入字节数组的长度（字节数）。  
+- **描述（Short Description）**：返回输入字节数组的长度（字节数）。`Size` 保留原值，若不再需要该栈值，可用 `Delete` 清理。
 - **参数（Parameters）**：  
   - `bytes_data`  
     - 类型（Type）：BYTES  
@@ -895,57 +806,41 @@
   - 含义：字节数组的长度（字节数）     
 - **使用示例（Example）**：  
   ```python
-  str: string = "hello"
-  result: int = Size(str)  # 输出：5（"hello"包含5个字节）
+  data = Push(0x01020304)
+  length = Size(data)  # 4
+  Delete(data)
   ``` 
 
 ## 十一、数字转换函数
 
 ### 1. NumToBin
-- **函数名（Function Name）**：NumToBin  
-- **描述（Short Description）**：将整数转换为指定长度的字节数组并返回。   
-- **参数（Parameters）**：  
-  - `num`  
-    - 类型（Type）：INTEGER  
-    - 是否可选（Optional/Required）：Required  
-    - 用途：待转换的整数 
-    - 默认值：无 
-  - `length`  
-    - 类型（Type）：INTEGER  
-    - 是否可选（Optional/Required）：Required  
-    - 用途：目标字节数组的长度（必须≥0）
-    - 默认值：无  
-- **返回值（Returns）**：  
-  - 类型：BYTES  
-  - 含义：长度为`length`的、`num`的二进制表示字节数组   
-- **使用示例（Example）**：  
-  ```python
-  # 转换为2字节数组
-  a: int = 10
-  result = NumToBin(a, 2)  # 结果："0x0a00" （小端序）
 
-  # 长度不足时补0
-  b: int = 5
-  result = NumToBin(b, 4)  # 结果："0x05000000"
-  ```  
+`NumToBin(num, length)` 将整数转换为指定长度的字节串，长度不能为负。下表列出同一表达式在两个本地入口中的结果。
+
+| 表达式 | `ast` | `run` |
+|---|---|---|
+| `NumToBin(10, 2)` | `0x0a00` | `0x000a` |
+| `NumToBin(5, 4)` | `0x05000000` | `0x00000005` |
+| `NumToBin(256, 1)` | 长度不足，执行失败 | `0x00`，只保留低字节 |
+
+[AST 实现](../src/interpreter/builtin_runtime.cpp)按小端脚本数编码，扩展长度时把符号位放在最后一个字节。[字节码模拟器](../src/debugger/vm/bvm_simulator.cpp)的 `op_num2bin` 按大端顺序构造字节串。查看字节串时以十六进制输出为准，栈旁的 `int=` 是对该字节串的另一次数值解释。
 
 ### 2. BinToNum
-- **函数名（Function Name）**：BinToNum  
-- **描述（Short Description）**：将字节数组转换为整数并返回。   
-- **参数（Parameters）**：  
-  - `bytes_data`  
-    - 类型（Type）：BYTES  
-    - 是否可选（Optional/Required）：Required  
-    - 用途：待转换为整数的字节数组 
-    - 默认值：无 
-- **返回值（Returns）**：  
-  - 类型：INTEGER  
-  - 含义：字节数组解析后的整数    
-- **使用示例（Example）**：  
-  ```python
-  bytes_data: hex = 0x1234
-  result = BinToNum(bytes_data)  # 结果：13330
-  ```  
+
+`BinToNum(bytes_data)` 将字节串转换为整数。AST 对参数调用 `toScriptNum()`，模拟器的 `op_bin2num` 从第一个字节开始依次左移累加。
+
+```ct
+Contract Conversion:
+    def main():
+        Return(BinToNum(0x1234))
+```
+
+将合约保存为 `conversion.ct`，分别执行以下命令。预期 AST 返回 `13330`，字节码模拟器返回 `4660`。这些结果描述本仓库的本地执行行为。
+
+```bash
+./build/bin/utxo_Interpreter ast conversion.ct main
+./build/bin/utxo_Interpreter run conversion.ct main
+```
 
 ## 十二、逻辑运算
 
@@ -1009,12 +904,17 @@
 - **返回值（Returns）**：无
 - **使用示例（Example）**：
   ```python
+  actual = Push(0x01)
+  expected = Push(0x01)
   condition = Equal(actual, expected)
   Verify(condition)
+  Return 1
   ```
 - **字节码（Bytecode）**：参数会先移动到栈顶，随后生成 `OP_VERIFY`。参数已经在栈顶时不会生成额外的栈移动指令。
 
 ## 十三、其它内置函数
+
+以下栈示例描述编译和字节码执行的行为。`ast` 在环境中记录变量状态，`Delete` 与 `Keep` 每次只接受一个参数。
 
 ### 1. SetAlt
 - **函数名（Function Name）**：SetAlt
@@ -1030,9 +930,9 @@
   - 含义：仅调整主栈和副栈的元素构成（仅迁移指定变量），无具体返回内容
 - **使用示例（Example）**：
   ```python
-    # 初始状态：主栈[ x, y, a, c, b ]，副栈[ d, e ]，指针在主栈栈顶（b右侧）
-    SetAlt(a);  
-    # 执行后：主栈[ x, y, c, b ]，副栈[ a, c, b, d, e ]，指针移动到a的位置
+    # 主栈顶在右侧，副栈顶在左侧。初始主栈 [x, y, a, c, b]，副栈 [d, e]
+    SetAlt(a)
+    # 移动后主栈 [x, y, c, b]，副栈 [a, d, e]
   ```
 
 ### 2. SetMain
@@ -1050,7 +950,7 @@
 - **使用示例（Example）**：
   ```python
     # 初始状态：主栈[ x, y ]，副栈[ a, c, b, d, e ]（a 为副栈顶）
-    SetMain(b);
+    SetMain(b)
     # 执行后：主栈[ x, y, b ]，副栈[ a, c, d, e ]
   ```
 
@@ -1065,38 +965,29 @@
 - **使用示例（Example）**：
   ```python
     a = Push(10)
-    result = a.Clone();  # 克隆变量a
+    result = a.Clone()  # 克隆变量a
   ```
 
 ### 4. Slice
-- **函数名（Function Name）**：Slice
-- **描述（Short Description）**：对字节数组执行切片操作，支持“从开头截取”“截取到末尾”“指定长度截取”三种模式。
-- **参数（Parameters）**：
-  - `start`
-    - 类型（Type）：INTEGER
-    - 是否可选（Optional/Required）：Required
-    - 用途：切片起始位置（-1表示从开头，正数表示具体索引）
-    - 默认值：无
-  - `end`
-    - 类型（Type）：INTEGER
-    - 是否可选（Optional/Required）：Required
-    - 用途：切片结束位置（-1表示到末尾，正数表示结束索引或长度）
-    - 默认值：无
-- **返回值（Returns）**：
-  - 类型：BYTES
-  - 含义：切片后得到的子字节数组，压入栈顶
-- **使用示例（Example）**：
-  ```python
-    data: hex = 0x01020304
-    #从开头截取到位置2
-    result1 = data.Slice(-1, 2);  # 结果：0x0102
 
-    #从位置1截取到末尾
-    result2 = data.Slice(1, -1);  # 结果：0x020304
+`data.Slice(start, length)` 消费字节串并返回截取的字节串。需要再次使用原值时，先用 `Clone()` 保存副本。
 
-    #从位置1截取2个字节
-    result3 = data.Slice(1, 2);   # 结果：0x0203
-  ```
+- `start` 为从 0 开始的字节偏移量，`-1` 也表示从头开始。
+- `length` 为截取的字节数，`-1` 表示取到末尾。编译器拒绝同时选择起点和终点的特殊组合，即 `Slice(0, -1)` 和 `Slice(-1, -1)`。
+
+```python
+Contract CheckSlices:
+    def main():
+        data = Push(0x01020304)
+        first = data.Clone()
+        result1 = first.Slice(-1, 2)
+        second = data.Clone()
+        result2 = second.Slice(1, -1)
+        result3 = data.Slice(1, 2)
+        EqualVerify(result1, 0x0102)
+        EqualVerify(result2, 0x020304)
+        Return(Equal(result3, 0x0203))
+```
 
 ### 5. Delete
 - **函数名（Function Name）**：Delete
@@ -1113,14 +1004,14 @@
 - **使用示例（Example）**：
   ```python
     # 删除单个普通变量
-    Delete(x);  # 删除主栈或副栈中的变量x
+    Delete(x)  # 删除主栈或副栈中的变量x
 
     # 删除结构体变量（递归删除字段）
     # 存在结构体person，包含person.name（字符串）、person.age（整数）
-    Delete(person);  # 同时删除person、person.name、person.age
+    Delete(person)  # 同时删除person、person.name、person.age
 
     # 批量删除多变量
-    Delete(a, b, c);  # 批量删除变量a、b、c
+    Delete(a, b, c)  # 批量删除变量a、b、c
   ```
 
 ### 6. Pop
@@ -1139,11 +1030,11 @@
   ```python
     # 移除普通变量（从主栈或副栈查找并移除）
     a = Push(10)
-    Pop(a);
+    Pop(a)
 
     # 移除结构体变量（会递归移除字段符号，例如 person.name / person.age）
     # 前提：person 是一个结构体变量，存在 person.name、person.age 等字段
-    Pop(person);
+    Pop(person)
   ```
 
 ### 7. Push
@@ -1161,33 +1052,31 @@
 - **使用示例（Example）**：
   ```python
     # 推送字面量
-    result = Push(10);  # 推送10到主栈
+    first = Push(10)  # 推送10到主栈
 
     # 推送固定区变量
-    # 前提：固定区存在变量msg
-    result = Push(msg);  # 推送msg的值到主栈
+    msg: string = "hello"
+    second = Push(msg)  # 推送msg的值到主栈
   ```
 
 ### 8. Keep
 - **函数名（Function Name）**：Keep
-- **描述（Short Description）**：零成本抽象函数，用于标记保留指定数量的变量。
+- **描述（Short Description）**：零成本抽象函数，用于标记需要保留的变量。
 - **参数（Parameters）**：
   - `variable1, variable2, ...`
     - 类型（Type）：任意类型（默认视为`BYTES`）
     - 是否可选（Optional/Required）：Required（至少1个）
     - 用途：需要标记保留的变量
     - 默认值：无
-- **返回值（Returns）**：
-  - 类型：与输入参数相同类型（默认`BYTES`）
-  - 含义：返回与输入数量和类型完全一致的值，仅标记保留状态
+- **返回值（Returns）** 在字节码生成阶段只标记保留的变量，不会为结果分配新栈槽。请将 `Keep` 用作独立语句。`ast` 对单个变量做标记后会返回它的值。
 - **使用示例（Example）**：
   ```python
     # 保留单个变量
     a = Push(10)
-    Keep(a);  # 标记保留变量a
+    Keep(a)  # 标记保留变量a
 
     # 保留多个变量
     x = Push(123)
     y = Push("hello")
-    Keep(x, y);  # 标记保留变量x、y
+    Keep(x, y)  # 标记保留变量x、y
   ```

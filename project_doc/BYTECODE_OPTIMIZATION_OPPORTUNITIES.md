@@ -1,216 +1,90 @@
 # 字节码生成优化机会分析
 
-> 本文档对 AtomicProof Compiler（`apc` / `UTXO_Interpreter`）当前字节码生成路径做一次机会盘点，目的是为"进一步减少生成字节码量"提供可落地的改进清单。文档**不含基准数据**（待后续 benchmark 补充），也**不是任何单一 PR 的实施文档**，而是供团队/后续 Contributor 取用的参考。
+以下沿用原清单中的 3.1 至 3.13 编号，按当前解释器的编译管线区分已实现规则和可继续测量的方向。
 
----
+## 一、先确认比较的产物
 
-## 一、背景与目标
+[标准编译管线](../src/compiler/bytecode_pipeline.cpp) 在导出 JSON 时依次运行 `LexerPass`、`ParserPass`、`ASTToBytecodePass`、`BytecodePeepholePass`、`BytecodeFinalizePass` 和 `ExportResultsPass`。
 
-当前编译 Pipeline 注册于 [main.cpp:1331-1343](../main.cpp#L1331-L1343)：
-`LexerPass → ParserPass → ASTToBytecodePass（含 CollectSymbols / PreAnalysis / StaticInfo / ConstantFolder / AstToBytecode 五个子 Visitor）→ ExportResultsPass`。
+- [AST 转换器](../src/compiler/ast_to_bytecode_converter.h) 先解析全局常量，再检查符号、收集静态信息、预分析、折叠常量、规划值的生命周期，最后生成候选指令。
+- [BytecodeGenerator](../src/bytecode/bytecode_generator.h) 使用[带类型的指令](../src/bytecode/bytecode_ir.h)。`BytecodeArtifact` 同时描述锁定脚本、解锁模板、构造参数和布局要求。`instructions()` 为旧调用方提供兼容表示。
+- [布局](../src/bytecode_finalize_pass.h)和[导出](../src/export_results_pass.h)会影响最终结果。默认的 `legacy_v1` 在可执行区以 `OP_RETURN` 结尾时，按 64 字节边界填充该区，保留不可变后缀。`canonical_v2` 会把具体布局留到[物化](../src/bytecode/bytecode_materializer.cpp)时确定。
 
-经盘点，字节码生成路径上**已有相当多的点状优化**（见 §二）；但**缺少字节码层的窥孔 Pass**，也缺少**跨表达式/跨分支的活跃性与死代码分析**。本文围绕"减小最终脚本字节数"这个目标，整理三个梯度的改进机会。
+比较时固定构建配置、编译参数、产物格式和构造参数。完整十六进制脚本的长度为字符数除以二。含占位符的 `legacy_v1` 脚本只能先统计已知字节，并另记占位符序列。`canonical_v2` 有未绑定参数时导出 `lock.template` 和 `lock.relocations`，需用同一组实参物化后再计总长。JSON 文件大小、ASM 项数和调试 PC 数量都不能代替脚本字节数。
 
-## 二、现状盘点（已实现、请勿重复提案）
+## 二、已有的局部优化
 
-| 范畴 | 已有能力 | 位置 |
-|------|---------|------|
-| AST 层常量折叠 | 一元 `-` / `!`；二元 `+ - * / % == != < > <= >= && \|\|`（仅 Number） | [constant_folder.cpp:259-331](../src/compiler/constant_folder.cpp#L259-L331) |
-| 单赋值常量传播 | 标量 + 整元素字面量数组；循环体内赋值自动失效；按函数隔离 | [constant_folder.cpp:23-38](../src/compiler/constant_folder.cpp#L23-L38)、[:342-384](../src/compiler/constant_folder.cpp#L342-L384) |
-| 小整数编码 | `0 → OP_0`、`-1 → OP_1NEGATE`、`1..16 → OP_1..OP_16` | [bytecode_helper_fun.h:60-79](../src/bytecode/bytecode_helper_fun.h#L60-L79) |
-| PushData 长度自适应 | ≤75 直接前缀、≤255 PUSHDATA1、≤65535 PUSHDATA2、否则 PUSHDATA4 | 同上 |
-| Roll 微优化 | `ROLL(0) → ∅`、`ROLL(1) → OP_SWAP`、`ROLL(2) → OP_ROT` | [ast_to_bytecode_visitor.cpp:3442-3464](../src/compiler/ast_to_bytecode_visitor.cpp#L3442-L3464) |
-| Pick 微优化 | `PICK(0) → OP_DUP`、`PICK(1) → OP_OVER` | [ast_to_bytecode_visitor.cpp:3466-3484](../src/compiler/ast_to_bytecode_visitor.cpp#L3466-L3484) |
-| 二元运算预分析 | 标识符-标识符在栈上的四种位置形态（A/A'/B/B'）+ 可交换运算利用；`x±1 → OP_1ADD/OP_1SUB`；`x±0`、`x*1`、`x/1` 恒等式；`0-x → OP_NEGATE` | [ast_to_bytecode_visitor.cpp:1918-2110](../src/compiler/ast_to_bytecode_visitor.cpp#L1918-L2110) |
-| if 条件反相合并 | `if (a != b)` → `OP_EQUAL + OP_NOTIF`（省 1 字节，免 OP_NOT） | [ast_to_bytecode_visitor.cpp:351-369](../src/compiler/ast_to_bytecode_visitor.cpp#L351-L369) |
-| 作用域清理 | 按栈位排序后批量清理；连续 DROP 合并为 `OP_2DROP`；次栈顶用 `OP_NIP`（替 ROLL+DROP） | [ast_to_bytecode_visitor.cpp:233-294](../src/compiler/ast_to_bytecode_visitor.cpp#L233-L294) |
-| 零成本赋值 | 新变量 = 栈上值时原地 `renameAtPosition`，不发射字节码 | [ast_to_bytecode_visitor.cpp:805-854](../src/compiler/ast_to_bytecode_visitor.cpp#L805-L854) |
+| 范畴 | 当前行为 | 实现位置 |
+|---|---|---|
+| 常量传播 | 单次赋值的标量字面量和各项均为字面量的数组可参与传播。循环目标及重复赋值需保守处理 | [constant_folder.cpp](../src/compiler/constant_folder.cpp) |
+| 小整数与压栈 | `0`、`-1`、`1..16` 使用对应短指令。编码器根据载荷及策略选择 Push 编码 | [bytecode_helper_fun.h](../src/bytecode/bytecode_helper_fun.h)、[script_codec.h](../src/bytecode/script_codec.h) |
+| 浅栈操作 | `ROLL(0)` 无需发码，深度 1、2 可用 `OP_SWAP`、`OP_ROT`，移除次栈顶可用 `OP_NIP` | [栈操作](../src/compiler/ast_to_bytecode_visitor.cpp)、[辅助函数](../src/bytecode/bytecode_helper_fun.h) |
+| 算术表达式 | 根据栈位置及可交换性减少搬运，在适用时把加减 1 转为 `OP_1ADD` 或 `OP_1SUB` | [表达式生成](../src/compiler/ast_to_bytecode_visitor.cpp) |
+| 作用域和赋值 | 作用域退出时按位置清理栈槽，部分新绑定可直接重命名 | [控制流与赋值](../src/compiler/ast_to_bytecode_visitor.cpp) |
 
-## 三、优化机会
+## 三、原有提案逐项复核
 
-按"预期 ROI × 独立性"排序成三个 Tier。每条给出：**问题 → 位置 → 做法要点 → 风险/注意**。
+### 3.1 字节码窥孔优化（已实现）
 
-### Tier 1 — 高 ROI、相对独立，建议优先立项
+[BytecodePeepholePass](../src/bytecode_peephole_pass.h) 已处理相邻两条和三条指令的重写。例如可以消去完整常量压栈后紧跟的 `OP_DROP`，或把连续两次 `OP_DROP` 合并为 `OP_2DROP`。
 
-#### 3.1 字节码层 Peephole Optimizer（当前完全缺失）
+删除 `OP_DUP OP_DROP` 和 `OP_SWAP OP_SWAP` 分别需要证明至少有一个和两个输入。双重取反合并要求前序指令能证明输入是规范布尔值。新规则要保留栈下溢等失败行为，避免跨越控制流或不可变数据边界，并同步重映射调试 PC。结构化分支的公共尾部另见 [StructuredIfTailOptimizer](../src/bytecode/structured_if_tail_optimizer.cpp)。
 
-- **问题**：AST 层优化只能看到"当前节点内部"的序列。跨节点拼接出来的冗余（如两个相邻语句在边界产生 `OP_SWAP OP_SWAP`、`OP_DUP 结合后的 OP_DROP`）没有任何 Pass 再扫一遍。
-- **位置**：新 Pass，建议挂在 [bytecode_generator.cpp](../src/bytecode/bytecode_generator.cpp) 最终装配之后、[export_results_pass.h](../src/export_results_pass.h) 之前。
-- **做法要点**：对线性指令流做滑动窗口（长度 2-3）匹配重写。典型规则（仅列未被覆盖的）：
-  - `PUSH x ; OP_DROP` → ∅（干掉纯副作用表达式语句产生的栈顶）
-  - `OP_SWAP ; OP_SWAP` → ∅
-  - `OP_NOT ; OP_NOT` → `OP_0NOTEQUAL`
-  - `OP_DUP ; OP_DROP` → ∅
-  - 连续 `OP_DROP` 的更多合并（与作用域清理重叠但覆盖跨语句情形）
-- **风险**：
-  - 必须跳过受 `OP_IF/OP_ELSE/OP_ENDIF/OP_CODESEPARATOR` 分割的**控制流边界**（不同分支间的序列不能合并）。
-  - 必须保留 `OP_SIZE` / `OP_DEPTH` 等依赖栈形的操作码的前序副作用。
-  - 对 `--debug-output` JSON 里的 PC 映射要同步更新，否则断点会漂移。
+### 3.2 死分支与空循环（已实现）
 
-#### 3.2 死分支 / 死循环消除
+[ConstantFolder::foldStmt](../src/compiler/constant_folder.cpp) 对可确定的数字条件保留选中分支，并通过 [RangePlan](../src/compiler/range_plan.cpp) 判断静态循环是否为空。预分析先于折叠，不能依赖剪枝跳过源程序的合法性检查。验证类调用具有可观察的失败行为，不能套用普通死代码规则。
 
-- **问题**：[ConstantFolder](../src/compiler/constant_folder.cpp) 已经会把 `if (1==1) {...}` 折叠成 `if (1) {...}`，但**条件折成字面量后没有进一步剪枝**，仍会生成 `OP_1 OP_IF ... OP_ELSE ... OP_ENDIF` 的完整控制流。
-- **位置**：在 ConstantFolder 出口追加一个轻量 AST 重写；或独立为 `DeadBranchEliminator` Pass 放在 ConstantFolder 之后、AstToBytecodeVisitor 之前。
-- **做法要点**：
-  - `IfNode.condition` 为 Number 字面量 → 直接替换整条语句为对应分支的 `BlockNode`，丢弃另一侧。
-  - `ForNode.iterable` 为空数组字面量 → 整条语句删除。
-  - `require(literalTrue)` → 删除；`require(literalFalse)` → 编译期报错。
-- **风险**：分支内如果有**有副作用的声明**（对外可见的变量），直接丢弃可能改变符号表；需沿用 ConstantFolder 里对循环体赋值 `+1` 计数的保守思路，只剪"整块纯计算"的死分支。
+### 3.3 表达式语句的结果清理（已实现，按结果类型区分）
 
-#### 3.3 ExprStmtNode 无副作用表达式立即 DROP
+[visit(ExprStmtNode&)](../src/compiler/ast_to_bytecode_visitor.cpp) 对非调用表达式检查主栈增长量，只有实际发出了指令才插入 `OP_DROP`。只增加编译期占位符时清理符号即可。未使用的结构体调用结果会报错。其他调用可能把值移入副栈，仅凭编译期占位符数量无法判断应删除的真实栈项。
 
-- **问题**：[ast_to_bytecode_visitor.cpp:916-921](../src/compiler/ast_to_bytecode_visitor.cpp#L916-L921) 的 `visit(ExprStmtNode&)` 只是 `visitExpr(...)`，表达式的结果若是运行时值（占位符），会留在栈顶直到作用域退出时被清理。间接导致后续每一次 ROLL 的距离都 +1。
-- **位置**：同上入口。
-- **做法要点**：
-  - PreAnalysisVisitor 标注该表达式是否产生副作用（读链上数据、调用内置哈希等视情况判断）。
-  - 无副作用且栈顶有值 → 在 ExprStmtNode 末尾 emit `OP_DROP`（后续 §3.1 的 peephole 还能与相邻序列进一步合并）。
-- **风险**：当前很多表达式的"返回"其实是 placeholder，未必真正入栈，要配合 `m_scopePtr->top()` 检查。
+### 3.4 常量折叠的运算覆盖（可扩展）
 
----
+[StaticIntegerEvaluator](../src/compiler/static_integer_evaluator.cpp) 支持一元负号、逻辑非、整数算术、比较和逻辑运算，并检查溢出和除数为零等情况。评估字节串拼接等额外规则时，先核实[语言语法](../doc/GRAMMAR_SPECIFICATION.md)、内置函数行为及长度约束，再验证折叠前后的载荷和错误行为。
 
-### Tier 2 — 中等 ROI，多数是对已有优化的扩展
+### 3.5 逻辑运算的常量边界（已实现）
 
-#### 3.4 常量折叠的运算覆盖扩展
+[ConstantFolder::foldExpr](../src/compiler/constant_folder.cpp) 先递归处理两侧表达式。左侧为数值常量时，`0 && x` 可折为 0，`非零 || x` 可折为 1。右侧为常量时不可据此跳过左侧求值。编译期折叠也不能保证右侧表达式免于静态诊断。
 
-- **问题**：[tryFoldBinary](../src/compiler/constant_folder.cpp#L259-L331) 仅覆盖算术 / 比较 / 逻辑运算；字面量 **位运算**（`& | ^ << >>`，若 `.ct` 语法支持）与**字符串/字节串拼接**（如 `"ab" + "cd"`、`hex"01" + hex"02"`）完全未参与折叠。
-- **位置**：同文件 `tryFoldBinary` + 可能需扩展 `literalAsInt` 之外的字面量取值辅助。
-- **做法要点**：
-  - 先确认语法层面支持哪些字面量运算（查 [doc/GRAMMAR_SPECIFICATION.md](../doc/GRAMMAR_SPECIFICATION.md) 与 [src/parser/](../src/parser/)）。
-  - 字节串拼接需要与 `TypeValidator::getHexDataSize` 相关的长度校验配合，避免折叠后超限。
-- **风险**：位运算在 Bitcoin Script 原生指令集里**部分不可用**（OP_AND/OP_OR/OP_XOR 在多数网络被禁用）；但如果是**编译期折叠成字面量**则无所谓，仍然有收益。
+### 3.6 跨分支的副栈保存（原假设已失效）
 
-#### 3.5 短路运算的常量边界传播
+[控制流生成](../src/compiler/ast_to_bytecode_visitor.cpp) 从同一入口状态编译两个分支。两臂都能到达汇合点时，按需要物化分支值并检查主栈、副栈布局是否兼容。后续应测量汇合时的物化和搬运成本。仅用写集合删掉搬运可能破坏副栈布局。
 
-- **问题**：目前常量折叠要求**两侧都是字面量**才折叠 `&&` / `||`。实际上 `false && any` 恒为 `false`、`true || any` 恒为 `true`，无需右侧为字面量。
-- **位置**：[constant_folder.cpp tryFoldBinary](../src/compiler/constant_folder.cpp#L308-L311) 前增加一个特例分支；或在 `foldExpr` 里对 `&&/||` 作专门判断。
-- **做法要点**：左侧折到 `0 / 非0` 后，若短路成立则整体替换为左侧结果；否则退化为右侧。
-- **风险**：若右侧含副作用（调用、require），不能直接丢弃；需要一个"纯表达式"判据（可复用 §3.3 的副作用分析）。保守策略：只对两侧都是标识符/字面量/索引访问时启用。
+### 3.7 赋值时选择栈操作序列（已实现）
 
-#### 3.6 Alt-Stack 跨 if-else 分支共享保存精简
+[emitCopyAssignment](../src/compiler/ast_to_bytecode_visitor.cpp) 用旧序列的字节数约束 [StackPermutationPlanner](../src/bytecode/stack_permutation_planner.h) 的搜索。复制规划的源和目标深度上限由 `MAX_COPY_DEPTH` 给出，无法取得候选时回退到原序列。扩展搜索窗口需同时统计编译时间与脚本长度。
 
-- **问题**：`saveSharedAltStack` 在 [ast_to_bytecode_visitor.cpp:372](../src/compiler/ast_to_bytecode_visitor.cpp#L372) 对"跨分支共享变量"成对发射 `OP_TOALTSTACK/OP_FROMALTSTACK`。但如果**某个共享变量在进入的这个分支里根本没被写**，保存-恢复是空开销。
-- **位置**：[src/bytecode/symtab.cpp](../src/bytecode/symtab.cpp) 的 setAlt 路径 + [pre_analysis_visitor.cpp](../src/compiler/pre_analysis_visitor.cpp) 补一个 "per-branch write set" 收集。
-- **做法要点**：PreAnalysis 阶段为每个 if-else 分支记录被写入的标识符集合 `Writes(branch)`；saveSharedAltStack 只对 `Writes(thenBranch) ∪ Writes(elseBranch)` 的交集-并集运作（只保存实际可能被改的变量）。
-- **风险**：write-set 计算要穿透嵌套块、函数调用传参（按引用？本语言目前无此概念，按值所有权模型）；分析偏保守 = 不出错但收益变小，偏乐观 = 出错。先按保守方向实现。
+### 3.8 活跃性分析与死变量消除（已实现，范围受限）
 
-#### 3.7 赋值 `b = a` 的 Alt-Stack 路径自适应
+常量折叠器可删除仅一次赋值、从未读取、初始化为空或字面量的变量声明。普通表达式也可能消费输入，不能只检查返回值是否被读取。[AstLifetimePlanner](../src/compiler/ast_lifetime_planner.h) 在折叠后生成控制流图，[ValueLifetimeAnalyzer](../src/compiler/value_lifetime_analysis.h) 区分逻辑值和实际共享的存储，分析活跃性、别名、消费与逃逸。
 
-- **问题**：[ast_to_bytecode_visitor.cpp:776-792](../src/compiler/ast_to_bytecode_visitor.cpp#L776-L792)（情形 B：`posA < posB`）当前固定模式：`PICK(posA) ; (SWAP+TOALTSTACK)×posB ; TOALTSTACK ; DROP ; FROMALTSTACK×(posB+1)` —— 字节成本随 `posB` 线性增长（约 `2·posB + 5`）。
-- **位置**：同上。
-- **做法要点**：对 `posB ≤ 3` 的小距离，考虑替代序列（例如 `PICK(posA) ; ROLL(posB+1) ; DROP`），字节数可能更优。需要跑几组典型 posB 生成两种序列、对比长度，列成 lookup 表。
-- **风险**：不同 posA/posB 组合下最优序列不同；要用枚举 + 穷举比较做出决策表，不能凭直觉。应该配测试样例验证栈结果一致。
+### 3.9 最后一次使用后提前清理（已实现，要求严格收益）
 
----
+[转换器](../src/compiler/ast_to_bytecode_converter.h) 在候选确实执行了提前清理时，额外生成未启用该方案的基线。只有解锁模板和符号序列相同、已知字节数可比较且候选严格更短时，才采用提前清理。这个比较发生在后续窥孔和布局处理之前，最终收益还需按第一节复测。
 
-### Tier 3 — 高收益但需基础设施改造
+### 3.10 结构体字段访问复用（待评估）
 
-#### 3.8 活跃性分析 + 死变量消除
+在[复合类型生成](../src/compiler/ast_to_bytecode_visitor.cpp)中选取同一字段多次只读的样例，对比重复访问和保留临时副本的总成本。字段赋值、移动、变量别名及分支汇合会影响副本的有效性。额外栈槽也可能增加其他访问的深度。
 
-- **问题**：无任何一处记录"这个局部变量被读过几次 / 在哪里最后一次用"。声明后从未被读的变量仍然会完整经历 push + 作用域清理。
-- **位置**：在 [pre_analysis_visitor.h/.cpp](../src/compiler/pre_analysis_visitor.h) 增加一次活跃性扫描，或新增独立 Pass `LivenessAnalysisVisitor` 放在 ConstantFolder 之前/之后。
-- **做法要点**：
-  - 为每个声明记录 `read_count` 与 `last_use_position`（AST 路径）。
-  - `read_count == 0` 的变量：删除声明节点，并连带删除其 RHS（若无副作用）。
-  - 扩展 §3.3：让 ExprStmtNode 的副作用分析复用同一套。
-- **风险**：语言里可能存在**隐式被读**的场景（例如 `return` 隐式返回栈顶、某些内置函数按名称查栈槽），分析需要覆盖；否则会误删。推荐**先保守：只对 `VarDecl + 纯字面量 RHS` 启用**。
+### 3.11 类型信息与 PushData 编码（原建议需收窄）
 
-#### 3.9 last_use 提前 DROP
+[占位符的预期长度](../src/compiler/ast_to_bytecode_converter.h) 已能传给字节码产物。固定类型可用于检查载荷长度，实际编码仍取决于字节内容和产物格式。可优先比较载荷长度在 75/76、255/256 和 65535/65536 字节处的编码与物化结果，保留旧格式的兼容性。
 
-- **问题**：即使变量被读过，一旦最后一次读发生在作用域中段，剩余字节码仍需绕过它（每一条 ROLL 都要多算深度）。
-- **位置**：基于 §3.8 的 `last_use_position`。
-- **做法要点**：在 last_use 紧后 emit `OP_DROP` 并从 symtab 弹出，后续所有栈位深度减 1。
-- **风险**：与当前"作用域退出时一次性清理"的模型耦合较深，要改 Scope 的清理语义。非闭合窗口（闭合 if/else）里的 last_use 要小心。
+### 3.12 小函数内联（已实现）
 
-#### 3.10 结构体字段访问 CSE（公共子表达式消除）
+[私有函数及库函数](../src/compiler/ast_to_bytecode_visitor.cpp) 先登记，再在[调用点](../src/compiler/ast_to_bytecode_visitor.cpp)展开。后续可研究多次展开产生的重复指令，并验证参数绑定、多返回值、子作用域副栈限制与调试映射。
 
-- **问题**：`tx.version + tx.data.inputs + tx.data.outputs` 这类密集字段访问，每次都走完整 `getArrayElementLabel → getPos → emitPick` 链。若同一字段在一个基本块里被读多次，每次都是一次 PICK（字节码上 `<n> OP_PICK`）。
-- **位置**：[ast_to_bytecode_visitor.cpp FieldAccess/IndexAccess 处](../src/compiler/ast_to_bytecode_visitor.cpp)、[src/bytecode/scope.h](../src/bytecode/scope.h)。
-- **做法要点**：
-  - 在 StaticInfoVisitor 阶段统计基本块内 `(base, field-path)` 的出现次数。
-  - 对 ≥2 次出现的字段：首访问后保留栈顶副本并在 symtab 注册临时标签；后续访问用 emitPick(浅位置)。
-  - 离开基本块时统一 DROP 掉临时副本。
-- **风险**：结构体嵌套层级深时，保留栈顶副本本身占栈位，反而抬高其它变量的 pick 深度；需要一个收益模型（访问次数 × 深度差 vs. 维护成本）。
+### 3.13 重复字节串的复用（局部已实现，更大范围待评估）
 
-#### 3.11 类型驱动的 PushData 编码选择
+窥孔阶段已能用 `OP_DUP` 复用部分相邻的相同常量。对不相邻的长字节串，要把额外的保存、取用、清理和栈深变化一起计入成本。优先在单个基本块内测量，避免把临时值带过分支或改变显式副栈布局。
 
-- **问题**：[bytecode_helper_fun.h:60-79](../src/bytecode/bytecode_helper_fun.h#L60-L79) 的 PushData 编码选择**只看运行时字节长度**。编译时类型系统里已知长度的类型（`byte[20]`、`hex32`、`Addr`）未被利用来跳过某些长度检查或选择更紧凑的包装。
-- **位置**：[src/bytecode/byt_data_types.h](../src/bytecode/byt_data_types.h)、内置函数展开位点（见 [bytecode_builtin_function.h](../src/bytecode/bytecode_builtin_function.h)）。
-- **做法要点**：让 Builtin 展开模板在参数类型可在编译期确定长度时，直接落到 `直接长度前缀`；对 Boolean 字面量强制走 OP_0/OP_1。
-- **风险**：主要是保证与 `ScriptDecoder` 反汇编一致，以免 `--debug-output` 读回对不上。
+## 四、验证建议
 
-#### 3.12 小函数内联
+在项目根目录使用已配置 `BUILD_TESTING=ON` 的构建目录。调试信息回归还需启用 `BUILD_DEBUGGER`。
 
-- **问题**：无论 private 函数被调用几次，都会走正常的调用惯例（参数压栈 + 跳转 + 返回）。对**单点调用**或**函数体极小**的私有函数，完全可以在编译期内联展开。
-- **位置**：AST 层新增 `InlinerVisitor` Pass（在 ConstantFolder 与 AstToBytecode 之间）。
-- **做法要点**：
-  - 收集"私有 + 无递归 + 调用点数 ≤ 1 或函数体指令估算 ≤ N"的候选。
-  - 内联时把参数换成局部变量声明；保留 return 语义（最后一条表达式结果）。
-- **风险**：与 `--asa` 的 setAlt/setMain 子作用域限制交互复杂（参见 [project_doc/STACK_MANAGEMENT_MECHANISM.md](STACK_MANAGEMENT_MECHANISM.md)）。需要在 PreAnalysis 里检查候选是否涉及 alt-stack，涉及的话放弃内联。
+```bash
+cmake --build build
+ctest --test-dir build --output-on-failure -R '^(static-integer-evaluator|range-plan|ast-lifetime-planner|value-lifetime-analysis|stack-permutation-planner|structured-if-tail-optimizer|bytecode-peephole-pass|bytecode-finalize-pass|bytecode-materializer|export-results-pass|if-lowering-state|compiler-regression|debugger-branch-provenance|debugger-regression)$'
+```
 
-#### 3.13 重复字节串的运行时复用（常量池）
-
-- **问题**：同一个公钥 / 哈希值 / 魔数被多处 `PUSH`，每次都完整序列化一份（32-byte pubkey 至少是 33 字节）。
-- **位置**：[ast_to_bytecode_visitor.cpp](../src/compiler/ast_to_bytecode_visitor.cpp) visitLiteral + Scope 扩展。
-- **做法要点**：在函数序言里对"出现 ≥2 次、长度 ≥10 字节"的字节串字面量先 `PUSH`、再 `OP_TOALTSTACK`；使用点用 `OP_FROMALTSTACK OP_DUP OP_TOALTSTACK`（或再次 PUSH 备份副本）。需要在退出时清理。
-- **风险**：Alt-stack 预算紧张时反而不划算；且与 §3.6 的 Alt-Stack 共享保存冲突。建议只作为**短期常量池**（单函数内）。
-
----
-
-## 四、关键文件索引
-
-| 角色 | 路径 |
-|------|------|
-| emit 主路径 & 作用域清理 | [src/compiler/ast_to_bytecode_visitor.cpp](../src/compiler/ast_to_bytecode_visitor.cpp) |
-| AST 层常量折叠 | [src/compiler/constant_folder.cpp](../src/compiler/constant_folder.cpp) |
-| 字节码装配 | [src/bytecode/bytecode_generator.cpp](../src/bytecode/bytecode_generator.cpp) |
-| PushData / 小整数编码 | [src/bytecode/bytecode_helper_fun.h](../src/bytecode/bytecode_helper_fun.h) |
-| 栈 / 符号表 / Alt-Stack | [src/bytecode/symtab.cpp](../src/bytecode/symtab.cpp)、[src/bytecode/scope.h](../src/bytecode/scope.h) |
-| 类型信息 | [src/bytecode/byt_data_types.h](../src/bytecode/byt_data_types.h)、[src/bytecode/type_validator.h](../src/bytecode/type_validator.h) |
-| 预分析 / 静态信息 | [src/compiler/pre_analysis_visitor.h](../src/compiler/pre_analysis_visitor.h)、[src/compiler/static_info_visitor.h](../src/compiler/static_info_visitor.h) |
-| Pass 注册入口 | [src/pass/pass_manager.cpp](../src/pass/pass_manager.cpp)、[main.cpp:1331-1343](../main.cpp#L1331-L1343) |
-
-## 五、验证与对比建议（给实施者）
-
-1. **基线**：用当前 `main` 对 `test/` 下有代表性的样例分别编译，记录：
-   - 最终脚本字节数（`--debug-output` JSON 里的 `bytecode_length`、或直接量输出大小）；
-   - 反汇编（通过 `ScriptDecoder`）；
-   - BVM simulator 执行结果。
-2. **候选样例**：`test/scrypt_ported/*`、`wallet.ct`、`test_1.ct`…`test_4.ct`；特别覆盖：
-   - 含多层 if/else 的条件脚本（检验 §3.2、§3.6）；
-   - 结构体字段密集访问（检验 §3.10）；
-   - 含大量常量表达式的模板脚本（检验 §3.4、§3.5）；
-   - 大量局部变量的函数体（检验 §3.8、§3.9）。
-3. **等价性**：每一项落地后，对比前后的反汇编 diff 与 simulator 执行结果；任何语义等价不严格成立的改动必须回退。
-4. **回归**：确保 `--debug-output` JSON 仍然可被调试器正确加载（断点 / 变量查看 / PC 映射）。
-
-## 六、收益与风险一览
-
-| 条目 | 预期字节节省 | 实施难度 | 主要风险 |
-|------|-------------|---------|---------|
-| 3.1 字节码 Peephole | 3%-8%（经验估计，需 benchmark 验证） | 中 | 控制流边界、调试 PC 映射 |
-| 3.2 死分支消除 | 场景敏感，模板脚本可大 | 低 | 副作用检测需保守 |
-| 3.3 ExprStmt 立即 DROP | 小但普遍 | 低 | 依赖副作用分析 |
-| 3.4 常量折叠扩展（位/串） | 依赖语法支持度 | 低 | 字节串长度校验 |
-| 3.5 短路常量传播 | 小 | 低 | 右侧副作用判据 |
-| 3.6 Alt-Stack 分支精简 | 含分支脚本明显 | 中 | per-branch 写集精度 |
-| 3.7 赋值 Alt-Stack 自适应 | 赋值密集场景明显 | 中 | 枚举生成+测试 |
-| 3.8 活跃性 + 死变量 | 依赖代码风格 | 中-高 | 隐式读路径 |
-| 3.9 last_use 提前 DROP | 复合收益（让 ROLL 深度下降） | 高 | 作用域模型改造 |
-| 3.10 字段访问 CSE | 结构体密集场景明显 | 高 | 栈位预算 |
-| 3.11 类型驱动 PushData | 特定场景 1-2% | 中 | 反汇编一致性 |
-| 3.12 小函数内联 | 依赖使用模式 | 中-高 | 与 --asa 交互 |
-| 3.13 常量池 | 含重复长字节串时明显 | 中 | 与 3.6 冲突风险 |
-
-## 七、非目标
-
-- 本文档**不提供**基准数据 —— 上表的百分比为经验估计，真实数字需实施后 benchmark。
-- 不替代每项优化实施时的 PR 级别设计文档。
-- 不涉及**正确性增强**（类型检查、错误信息等），仅关注字节码长度。
-- 不讨论 Bitcoin Script 之外的后端（当前编译目标固定）。
-
-## 八、建议的实施顺序
-
-1. 先做 **§3.1 字节码 Peephole**：与现有 AST 层优化解耦，收益稳定，且能放大后续优化的增量。
-2. 再做 **§3.2 死分支消除**：利用已有 ConstantFolder 成果，改动面小。
-3. 然后 **§3.3 / 3.5**：副作用分析一旦建立，多处复用。
-4. Tier 3 按团队带宽择机立项，每一项都建议单独 PR 并附 benchmark。
+[编译回归](../test/compiler_regression/run_compiler_regression.sh)和[分支合流测试](../test/compiler_regression/if_lowering_state_test.cpp)可用于检查深浅栈赋值、循环、私有调用、复合类型和分支合流。对比基线与候选时，检查正常输出、预期失败结果、ABI、解锁模板、最终栈、不可变后缀和调试映射。逐项报告脚本字节数与编译耗时。
