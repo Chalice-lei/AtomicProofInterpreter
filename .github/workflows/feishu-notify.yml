@@ -6,49 +6,78 @@ on:
   pull_request:
     branches: [ main, test ]
 
+permissions:
+  contents: read
+
 jobs:
   process:
+    # 外部 PR 和 Dependabot PR 无法使用私有编译器的仓库密钥。
+    if: >-
+      github.event_name == 'push' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.user.login != 'dependabot[bot]')
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: AtomicProofInterpreter
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
         with:
+          path: AtomicProofInterpreter
+          persist-credentials: false
           fetch-depth: 0  # 拉取完整历史，保证 push/PR 的对比提交可用
 
       - name: Determine file change type
         id: file_check
         run: |
-          # 定义代码文件扩展名（根据项目补充）
-          CODE_EXTENSIONS=("cpp" "h" "cc" "cxx" "c")
-          
-          # 获取修改的文件列表（区分push和PR事件）
-          if [[ "${{ github.event_name }}" == "push" ]]; then
-            CHANGED_FILES=$(git diff --name-only HEAD^ HEAD | tr '\n' ' ')
-          else
-            CHANGED_FILES=$(git diff --name-only ${{ github.event.pull_request.base.sha }} ${{ github.event.pull_request.head.sha }} | tr '\n' ' ')
+          base="${{ github.event.pull_request.base.sha || github.event.before }}"
+          head="${{ github.event.pull_request.head.sha || github.sha }}"
+          # 新分支或强推后旧提交不可用时，检查整个源码树。
+          if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            base=$(git hash-object -t tree /dev/null)
           fi
-          
-          # 输出修改文件列表（调试用）
-          echo "Changed files: $CHANGED_FILES"
-          echo "changed_files=$CHANGED_FILES" >> $GITHUB_ENV
-          
-          # 核心判断：是否包含代码文件
+
+          CHANGED_FILES=$(git -c core.quotePath=false diff --name-only "$base" "$head" | tr '\n' ' ')
+          # 由 Git 直接匹配路径，避免文件名中的空格或转义字符影响判断。
           IS_CODE_CHANGE=false
-          for ext in "${CODE_EXTENSIONS[@]}"; do
-            # 检查是否有文件匹配代码扩展名
-            if echo "$CHANGED_FILES" | grep -q "\.$ext\b"; then
-              IS_CODE_CHANGE=true
-              break
-            fi
-          done
-          echo "is_code_change=$IS_CODE_CHANGE" >> $GITHUB_ENV
+          if ! git diff --quiet "$base" "$head" -- \
+            '*.cpp' '*.h' '*.cc' '*.cxx' '*.c' '*.hpp' '*.cmake' CMakeLists.txt '*/CMakeLists.txt' \
+            scripts/cross-platform-builder.sh scripts/common.sh .github/workflows/feishu-notify.yml; then
+            IS_CODE_CHANGE=true
+          fi
+
+          echo "Changed files: $CHANGED_FILES"
+          echo "changed_files=$CHANGED_FILES" >> "$GITHUB_ENV"
+          echo "is_code_change=$IS_CODE_CHANGE" >> "$GITHUB_ENV"
 
       # 代码文件更新：安装环境+执行构建
+      - name: Check compiler credentials
+        if: env.is_code_change == 'true'
+        env:
+          APC_READ_TOKEN: ${{ secrets.APC_READ_TOKEN }}
+        run: |
+          if [[ -z "$APC_READ_TOKEN" ]]; then
+            echo "::error::Set APC_READ_TOKEN with read-only Contents access to LoongYearMeta/AtomicProofCompiler."
+            exit 1
+          fi
+
+      - name: Checkout AtomicProofCompiler
+        if: env.is_code_change == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: LoongYearMeta/AtomicProofCompiler
+          # 与解释器配套的前端和调试接口，放在 CMake 默认查找的同级目录。
+          ref: 53790df3209434be9b69af1cbcc6bdcbb6fdb88f
+          path: AtomicProofCompiler
+          token: ${{ secrets.APC_READ_TOKEN }}
+          persist-credentials: false
+
       - name: Set up C++ environment (code change)
         if: env.is_code_change == 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake g++ make git
+          sudo apt-get install -y cmake g++ make git libboost-dev
 
       - name: Run build script (code change)
         if: env.is_code_change == 'true'
