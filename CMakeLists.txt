@@ -155,6 +155,10 @@ set(BUILD_TESTING "${APC_INTERPRETER_BUILD_TESTING}")
 # Git 信息（本仓库）
 # =============================================================================
 
+if(COMMAND apc_track_git_revision)
+    apc_track_git_revision()
+endif()
+
 execute_process(
     COMMAND git rev-parse HEAD
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
